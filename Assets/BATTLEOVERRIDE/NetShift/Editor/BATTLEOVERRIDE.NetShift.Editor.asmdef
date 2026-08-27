@@ -1,0 +1,19 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.Editor",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.Editor",
+    "references": [
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "BATTLEOVERRIDE.NetShift.HLAPI"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

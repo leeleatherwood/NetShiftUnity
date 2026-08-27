@@ -1,0 +1,40 @@
+# Shell scripts must keep LF endings. core.autocrlf=true on a Windows checkout would otherwise
+# rewrite them to CRLF, and a `#!/usr/bin/env bash\r` shebang fails with "bad interpreter" - which
+# is exactly how scripts/clippy_ratchet.sh and scripts/playmode_gate.sh would break on the
+# ubuntu-latest CI runners that invoke them.
+*.sh text eol=lf
+
+# Binary artifacts the artifact-stamp gate compares by content hash. Any line-ending translation
+# would corrupt them outright.
+*.dll binary
+*.pdb binary
+*.so  binary
+*.dylib binary
+
+# Unity binary asset formats, marked explicitly.
+#
+# Git's text/binary heuristic is good but not guaranteed, and a false "text" verdict on a Windows
+# clone with core.autocrlf=true rewrites bytes inside a .fbx or a .tif and corrupts the asset with
+# no error. Every format below is binary by definition, so say so rather than relying on detection.
+# It also stops git attempting to diff or merge them, which is never useful for these.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.tif   binary
+*.tiff  binary
+*.tga   binary
+*.psd   binary
+*.exr   binary
+*.hdr   binary
+*.gif   binary
+*.fbx   binary
+*.obj   binary
+*.blend binary
+*.wav   binary
+*.mp3   binary
+*.ogg   binary
+*.aif   binary
+*.ttf   binary
+*.otf   binary
+*.cubemap binary
+*.unitypackage binary

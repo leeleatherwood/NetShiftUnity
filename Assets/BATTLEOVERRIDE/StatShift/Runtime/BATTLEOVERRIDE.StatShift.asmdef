@@ -1,0 +1,16 @@
+{
+    "name": "BATTLEOVERRIDE.StatShift",
+    "rootNamespace": "BATTLEOVERRIDE",
+    "references": [
+        "BATTLEOVERRIDE.LogShift"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

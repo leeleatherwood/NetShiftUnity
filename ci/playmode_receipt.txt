@@ -1,0 +1,5 @@
+hash=9a7ef61f0ab05d185982af8dd6b4ee1ff97be49d6e8d795c69ad981d3d278e32
+unity=6000.3.19f1
+assembly=BATTLEOVERRIDE.NetShift.Tests;BATTLEOVERRIDE.NetShift.PerformanceTests
+total=291
+passed=291

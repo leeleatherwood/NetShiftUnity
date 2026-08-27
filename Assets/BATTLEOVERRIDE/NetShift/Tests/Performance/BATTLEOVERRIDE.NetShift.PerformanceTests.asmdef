@@ -1,0 +1,31 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.PerformanceTests",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.PerformanceTests",
+    "references": [
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner",
+        "Unity.PerformanceTesting",
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "BATTLEOVERRIDE.NetShift.HLAPI",
+        "BATTLEOVERRIDE.StatShift",
+        "BATTLEOVERRIDE.LogShift",
+        "Unity.Collections",
+        "Unity.Mathematics",
+        "Unity.Burst",
+        "Unity.Jobs"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll",
+        "Unity.PerformanceTesting.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

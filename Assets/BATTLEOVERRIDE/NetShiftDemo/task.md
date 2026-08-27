@@ -1,0 +1,4 @@
+- `[x]` Refactor PeerConnection.cs
+- `[x]` Refactor HitboxRewinder.cs & HitboxTimeline.cs
+- `[x]` Refactor NetShiftEntityRegistry.cs
+- `[x]` Refactor RecordedMatch.cs

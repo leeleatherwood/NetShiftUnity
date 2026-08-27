@@ -1,0 +1,19 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.Samples.QuickStart",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.Samples.QuickStart",
+    "references": [
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "BATTLEOVERRIDE.NetShift.HLAPI",
+        "Unity.Burst",
+        "Unity.Collections"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -1,0 +1,20 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.Samples.QuickStart.Editor",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.Samples.QuickStart.EditorTools",
+    "references": [
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "BATTLEOVERRIDE.NetShift.HLAPI",
+        "BATTLEOVERRIDE.NetShift.Samples.QuickStart"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

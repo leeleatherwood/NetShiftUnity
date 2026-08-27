@@ -1,0 +1,26 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f4bc2900883a9eb4b812c34bcbf5add0, type: 3}
+  m_Name: NetShiftPrefabDatabase
+  m_EditorClassIdentifier: BATTLEOVERRIDE.NetShift::BATTLEOVERRIDE.NetShift.Core.NetShiftPrefabDatabase
+  Prefabs:
+  - {fileID: 3036766368444864445, guid: 0dd471fbf47dc8e4eb5616d95e1c3c5e, type: 3}
+  - {fileID: 2434712777434491243, guid: 375e1d8104be7f74d99edc61231b7e92, type: 3}
+  - {fileID: 2326426448648074693, guid: 9b7675a8c142d2642b29a182b27eee01, type: 3}
+  - {fileID: 2701406157037496700, guid: e3e056c3d7bdbee4b95ac82ae7c5561f, type: 3}
+  - {fileID: 1964038149227509069, guid: e4e1758e632767e45b61753121aae434, type: 3}
+  PrefabGuids:
+  - 0dd471fbf47dc8e4eb5616d95e1c3c5e
+  - 375e1d8104be7f74d99edc61231b7e92
+  - 9b7675a8c142d2642b29a182b27eee01
+  - e3e056c3d7bdbee4b95ac82ae7c5561f
+  - e4e1758e632767e45b61753121aae434

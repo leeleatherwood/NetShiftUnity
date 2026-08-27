@@ -1,0 +1,78 @@
+site_name: NetShift
+site_description: Server-authoritative Unity netcode with client-side prediction, rollback and lag compensation.
+repo_url: https://github.com/NetShift/NetShiftUnity
+repo_name: NetShift/NetShiftUnity
+edit_uri: edit/main/Documentation/content/
+
+# Content lives in Documentation/content, NOT in a docs/ folder. /docs/ at the repo root is
+# gitignored and holds internal planning documents that are deliberately not published.
+docs_dir: content
+site_dir: site
+
+# _generated/ holds fragments written by scripts/docs_sync.sh and pulled in by transclusion. They
+# are not pages: excluding them keeps them out of the nav, the search index and the sitemap while
+# leaving them readable on disk for the snippets extension, which resolves real paths rather than
+# MkDocs pages.
+exclude_docs: |
+  _generated/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - content.action.edit
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+  # Code samples on this site are TRANSCLUDED from the real files, never pasted. base_path reaches
+  # the repo root so a page can include Assets/... directly.
+  #
+  # check_paths is the important line. Without it a renamed or deleted source file produces an
+  # empty include and a page that silently documents nothing; with it, the docs build fails. That
+  # is what makes the samples on this site gated rather than merely correct on the day they were
+  # written.
+  - pymdownx.snippets:
+      base_path:
+        - ..
+      check_paths: true
+
+plugins:
+  - search
+
+nav:
+  - Home: index.md
+  - Quick start: quickstart.md
+  - How prediction works: prediction.md
+  - Architecture: architecture.md
+  - Without HLAPI: llapi-only.md
+  - State and input: state-and-input.md
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/NetShift/NetShiftUnity

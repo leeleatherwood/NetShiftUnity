@@ -1,0 +1,71 @@
+name: Documentation
+
+# Builds Documentation/ and publishes it to GitHub Pages.
+#
+# The site transcludes its code samples straight out of Assets/ rather than copying them, and
+# mkdocs.yml sets pymdownx.snippets check_paths - so a renamed or deleted sample fails this build
+# instead of silently publishing a page with an empty code block. That is the point of the setup:
+# the docs are gated by the same rule as everything else here, not merely correct on the day they
+# were written.
+#
+# Pull requests build but do not deploy, so a broken transclusion is caught before it reaches main.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install MkDocs
+        run: pip install mkdocs-material
+
+      # Fails if a number on the site no longer matches the gate that produces it. Network is off
+      # here, so this checks the locally-derived fragments (line counts) and leaves the competitor
+      # table - which needs to fetch three repositories - to the author's local run.
+      - name: Documentation numbers match their sources
+        run: ./scripts/docs_sync.sh --check
+
+      # --strict turns warnings into errors: a broken internal link, a page missing from nav, or a
+      # snippet that resolved to nothing all fail the build.
+      - name: mkdocs build --strict
+        working-directory: Documentation
+        run: mkdocs build --strict
+
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: Documentation/site
+
+  deploy:
+    name: Deploy to Pages
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

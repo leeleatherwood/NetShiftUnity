@@ -1,0 +1,27 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.LLAPI",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.LLAPI",
+    "references": [
+        "Unity.Burst",
+        "Unity.Collections",
+        "Unity.Mathematics",
+        "Unity.Networking.Transport",
+        "BATTLEOVERRIDE.LogShift",
+        "BATTLEOVERRIDE.StatShift"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.transport",
+            "expression": "",
+            "define": "UNITY_TRANSPORT"
+        }
+    ],
+    "noEngineReferences": false
+}

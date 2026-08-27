@@ -1,0 +1,19 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.HLAPI",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.HLAPI",
+    "references": [
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "Unity.Burst",
+        "Unity.Collections",
+        "BATTLEOVERRIDE.LogShift"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

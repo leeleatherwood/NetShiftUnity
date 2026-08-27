@@ -1,0 +1,28 @@
+{
+    "name": "BATTLEOVERRIDE.NetShiftBenchmarks",
+    "rootNamespace": "NetShiftBenchmarks",
+    "references": [
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "BATTLEOVERRIDE.NetShift.HLAPI",
+        "Unity.Collections",
+        "Unity.Mathematics",
+        "Unity.Burst",
+        "BATTLEOVERRIDE.StatShift",
+        "Unity.InputSystem"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.transport",
+            "expression": "",
+            "define": "UNITY_TRANSPORT"
+        }
+    ],
+    "noEngineReferences": false
+}

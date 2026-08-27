@@ -1,0 +1,89 @@
+name: CI
+
+# The library had no CI at all until this landed. Three of the defects that reached main were
+# things a build server notices for free: a crate that no longer formatted, a committed native DLL
+# that predated the Rust sources defining its #[repr(C)] ABI, and an analyzer DLL that was a stale
+# Debug artifact. Each gate below exists because that specific failure happened.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The Rust core's own gates - cargo fmt, cargo test, the clippy ratchet - are NOT here, and their
+# absence is not an oversight. NetShiftCore is closed and gated in its own private repository; a
+# job here would have no sources to run against. The binary it produces reaches this repository
+# already built, and the `artifacts` job below is what checks it is the one that was published.
+
+jobs:
+  artifacts:
+    name: Committed binaries are the ones that were stamped
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Two checks with deliberately different strength - see the header of the script, which
+      # spells out why, because conflating them is how a weak gate gets trusted as a strong one.
+      #
+      #   generator  a hash of its sources, so this is a real staleness gate: it catches a fix
+      #              landing without the DLL being re-deployed.
+      #   native     a hash of the BINARY, because NetShiftCore's sources are not in this
+      #              repository. It catches a swapped, truncated or locally-rebuilt DLL. It does
+      #              NOT catch the DLL being stale against the Rust it was built from - the
+      #              private core repository enforces that half before publishing.
+      - name: Native + generator artifact drift
+        run: ./scripts/artifact_stamp.sh check all
+
+  playmode:
+    name: PlayMode suite ran green on these sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The 110-test PlayMode suite cannot run here: it needs a Unity licence, a ~10GB editor
+      # image, and it DllImports a Windows-only netshift_core.dll, so a Linux image would gate a
+      # vacuous run. Instead the author runs scripts/playmode_gate.sh run locally, which writes a
+      # receipt only for a fully green suite, stamped with a content hash of every input that can
+      # change the outcome. This job re-derives that hash - no Unity required - and fails if any
+      # NetShift source, either committed binary, or the editor/package versions moved since.
+      #
+      # Before this existed the suite sat at 16 failures while CI stayed green, which is exactly
+      # how it got there.
+      - name: PlayMode receipt is current
+        run: ./scripts/playmode_gate.sh check
+
+  docs:
+    name: Documentation numbers match their sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The site publishes claims - "77 lines", the competitor table - and every one of them is
+      # generated from the script that gates it rather than typed into a page. This re-derives the
+      # locally-sourced fragments and fails if the committed ones drifted, which is the same shape
+      # as the artifact and PlayMode receipt gates above.
+      #
+      # The site BUILD (which also fails on a sample that no longer transcludes) is in docs.yml,
+      # because it needs the MkDocs toolchain and this job deliberately does not.
+      - name: Generated doc fragments are current
+        run: ./scripts/docs_sync.sh --check
+
+  generator:
+    name: Source generator builds in Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      # Not --warnaserror: the project emits two RS2008 "enable analyzer release tracking"
+      # warnings that are a deliberate opt-out, not a defect. This gate is here to catch the
+      # generator failing to compile at all, which is what a Unity-only workflow never notices
+      # until every consumer's build breaks at once.
+      - name: dotnet build -c Release
+        run: dotnet build SourceGenerators/NetShift.SourceGenerators/NetShift.SourceGenerators.csproj -c Release

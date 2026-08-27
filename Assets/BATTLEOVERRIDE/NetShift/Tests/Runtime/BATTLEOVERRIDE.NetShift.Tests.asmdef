@@ -1,0 +1,37 @@
+{
+    "name": "BATTLEOVERRIDE.NetShift.Tests",
+    "rootNamespace": "BATTLEOVERRIDE.NetShift.Tests",
+    "references": [
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner",
+        "BATTLEOVERRIDE.NetShift.LLAPI",
+        "BATTLEOVERRIDE.NetShift.HLAPI",
+        "BATTLEOVERRIDE.NetShift.Samples.QuickStart",
+        "BATTLEOVERRIDE.NetShift.Samples.LLAPIOnly",
+        "Unity.Collections",
+        "Unity.Mathematics",
+        "Unity.Burst",
+        "Unity.Jobs",
+        "BATTLEOVERRIDE.LogShift",
+        "BATTLEOVERRIDE.StatShift"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.transport",
+            "expression": "",
+            "define": "UNITY_TRANSPORT"
+        }
+    ],
+    "noEngineReferences": false
+}
