@@ -110,6 +110,85 @@ state, and things that happen to it are messages.
 
 ---
 
+## Player vs character, owner vs controller
+
+Two separations, both deliberate, and between them they decide who is allowed to move what. Getting
+these wrong is how netcode grows exploits, so NetShift keeps them as distinct fields rather than as
+a convention.
+
+### A player is not a character
+
+| | What it is | Lifetime |
+|---|---|---|
+| **Player** (`NetShiftPlayerSession`) | the person — a persistent `PlayerId` (SteamID, account id, whatever you use), a `SessionToken`, a team, a ping, and the id of whatever they currently control | outlives the socket |
+| **Character** (`NetShiftEntity`) | a thing in the world — transform, replicated state, hitboxes | outlives the player, or never has one |
+
+A connection is a third thing again, and the shortest-lived: `ConnectionId` is an ephemeral socket
+identifier that changes every time the network blips.
+
+The session runs a three-state lifecycle — **Active → Disconnected → Abandoned.** When the socket
+drops the player becomes `Disconnected` and the tick they dropped at is recorded; their character
+stays in the world, still simulated, still shot at. If they come back inside the timeout their
+`PlayerId` and `SessionToken` are matched, the new connection id is swapped in, and they resume the
+same character. Only when the timeout expires does the session become `Abandoned`, which revokes
+control of the character and raises `OnPlayerAbandoned` so the game decides what happens to the
+body.
+
+That is why the separation is not bookkeeping. Fusing player and character means a dropped packet
+storm deletes a character, a reconnect spawns a duplicate, and a spectator is a contradiction.
+Keeping them apart gets you:
+
+- **Reconnection that keeps the body.** Identity is the `PlayerId`, not the socket.
+- **Possession.** One player controls different characters over time — respawn, a vehicle, a turret,
+  a spectator camera. It is a field change and a broadcast, not a despawn and respawn.
+- **Characters with no player at all.** AI, props, projectiles — every entity replicates through the
+  same path, so nothing is special-cased for "player objects".
+- **Identity that survives host migration.** The authority moves; the `PlayerId` does not.
+
+### An owner is not a controller
+
+Every entity carries two ids, and they answer different questions:
+
+| | Question | Field |
+|---|---|---|
+| **Owner** | *whose simulation is authoritative for this?* | `OwnerId` |
+| **Controller** | *who is allowed to send input for this?* | `ControllerId` |
+
+By default the **server owns everything** — `OwnerId == 0` means server-owned, and the server is the
+final word on physics, position and interaction. A client granted `ControllerId` gets one privilege:
+its input for that entity will be executed. It is a controller, never an owner. If it predicts
+something impossible, the server's simulation overrides it and the client reconciles.
+
+**The check is per entity, per tick, against the player id — not the connection.** Input arriving
+for an entity whose `ControllerId` does not match the sending player's `PlayerId` is discarded and
+logged as an input hijack attempt. A modified client cannot drive another player's character by
+addressing it, because the authority to do so was never a property of the packet.
+
+The two ids move independently, which is what makes the model useful rather than merely tidy:
+
+- `GrantControl` / `RevokeControl` hand input authority to a player and take it back.
+- `TransferOwnership` moves authoritative simulation — to a client for a client-authoritative prop,
+  or to a headless shard worker for an AI swarm — **without** changing who is driving.
+- A shard can own a horde while the server still owns the players, and each side's entities
+  replicate through the same snapshot path.
+
+### What this buys the netcode
+
+This is not just an object model; the replication layer reads both fields every tick:
+
+- **Who predicts.** Prediction and rollback run only where the local peer `IsController`. Everyone
+  else's copy of that entity is interpolated between snapshots instead. One field decides which of
+  the two paths an entity takes on each machine.
+- **Who is authoritative.** `IsOwner` decides whose simulation result is the one that gets captured
+  into the snapshot. A shard-owned entity is captured by the shard and forwarded.
+- **What is enforceable.** Because input authority is a server-side field rather than something the
+  client asserts, validating it costs one comparison and cannot be bypassed by a malicious client.
+- **What survives disruption.** Sessions outliving connections is what makes a reconnect resume
+  rather than restart, and what lets host migration move the authority without every player losing
+  their identity along with it.
+
+---
+
 ## What you get
 
 The whole set — the parts every netcode needs, and the parts that took the longest to get right.
@@ -149,10 +228,14 @@ game code changes between them.
 ### Entities and ownership
 
 - **Spawn and despawn** replicated from the server, with a prefab registry per peer.
-- **Ownership and control are separate things.** The server owns the world; a client is granted
-  temporary authority to send input for a specific entity. `GrantControl`, `RevokeControl` and
-  `TransferOwnership` move each independently, and input for an entity you do not control is
-  rejected and logged rather than applied.
+- **Ownership, control and identity are three separate fields**, not a convention —
+  `GrantControl`, `RevokeControl` and `TransferOwnership` move them independently, and input for an
+  entity you do not control is discarded and logged. See
+  [player vs character, owner vs controller](#player-vs-character-owner-vs-controller).
+- **Sessions outlive connections.** A dropped player becomes `Disconnected`, not gone: the character
+  stays in the world and a reconnect inside the timeout resumes it, matched on `PlayerId` and
+  `SessionToken`. Only a timeout `Abandon`s the session, which revokes control and hands the body
+  back to the game to dispose of.
 - **Pooling with prewarm and decay**, spread across frames rather than stalling on a spike. An
   LLAPI-owned coroutine host runs it, so this works without the high-level API.
 - **Prefab identity by manifest index**, hashed and exchanged at connect. A content mismatch refuses
