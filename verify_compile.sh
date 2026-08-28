@@ -17,7 +17,15 @@
 # unsafe-code settings the generated codecs need. Do not reintroduce a fallback: if an .rsp is
 # missing, the right fix is to let Unity compile once, not to guess the flags.
 set -u
-cd /d/workspaces/NetShift || exit 1
+# Resolve the repository from this script's own location, the way every script in scripts/ does.
+#
+# This was `cd /d/workspaces/NetShift`, an absolute path to one machine's checkout. It broke the
+# moment the repository moved - and it would have been broken for every person who cloned this
+# repository anywhere else, which is everyone. The failure was not subtle once the compiler guard
+# below existed: it cd'd somewhere with no ProjectSettings, could not read the editor version, and
+# refused. Before that guard it would have found no .rsp files and reported a wall of errors about
+# a tree it was not even looking at.
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 # Scratch is per-process. It used to be a fixed /d/tmp/nsverify, and since the first thing this
 # does is rm -rf it, two concurrent runs (two agents, or a run started while another is finishing)
 # deleted each other's source lists mid-flight and reported a wall of CS0006 that looked like a
