@@ -4,8 +4,12 @@
 ![License](https://img.shields.io/badge/runtime-MPL--2.0-blue.svg?style=flat-square)
 ![Status](https://img.shields.io/badge/status-Alpha-orange?style=flat-square)
 
-**Server-authoritative netcode for Unity, with client-side prediction, rollback reconciliation and
-lag compensation.**
+**Server-authoritative, state-based netcode for Unity, with client-side prediction, rollback
+reconciliation and lag compensation.**
+
+The server replicates delta-compressed snapshots of the world against a baseline each client has
+acknowledged — the model Quake established, Source refined and Unreal's property replication shares.
+[Almost every other feature here follows from that choice.](#state-not-events)
 
 A Rust core owns transport, area-of-interest, snapshot packing and framing, the wire protocol,
 lag-compensation history and clock control. A C# runtime owns the tick loop, prediction, rollback
@@ -67,6 +71,45 @@ spawning on authentication — and the gameplay code is identical either way.
 
 ---
 
+## State, not events
+
+**NetShift replicates state.** Every tick the server captures the authoritative state of the world,
+works out what each client can see, and sends that client the difference between it and a frame that
+client has already acknowledged. Clients do not receive a stream of "player fired", "door opened",
+"health changed" and rebuild the world from it — they receive what the world *is*, and the framework
+works out the smallest way to say it.
+
+This is the model Quake established, Source refined and Source 2 still runs on: delta-compressed
+entity snapshots against a client-acknowledged baseline. Unreal's actor property replication is the
+same family — the server replicates *properties*, with relevancy deciding who hears about what, and
+RPCs used alongside for things that genuinely are events. It is the architecture serious competitive
+netcode has converged on, and it is not an implementation detail. **Almost every other feature on
+this page is a consequence of it.**
+
+| Feature | Why state-based makes it possible |
+|---|---|
+| **Prediction and rollback** | You can only rewind *to* something. Reconciliation restores a captured state and replays inputs forward from it — there is nothing to roll back to in an event stream. |
+| **Lag compensation** | Rewinding a target to what the shooter saw is reading historical state at a tick. Events have no "where was everything at tick N". |
+| **Interpolation** | Smoothing a remote entity means blending two state samples that bracket the render clock. Two events do not bracket anything. |
+| **Delta compression** | A delta is the difference between this state and a known baseline. That subtraction only exists because both sides hold a *value*, not a history of changes. |
+| **Dormancy** | An entity that has not changed since your baseline costs nothing — because "unchanged" is a comparison of two states. With events, silence and "no event yet" are indistinguishable. |
+| **Area of interest** | Omitting an entity a client cannot see is coherent: state is per-entity and self-describing. A dropped *event* is a fact lost forever. |
+| **Packet loss tolerance** | A lost snapshot is superseded by the next one, so state traffic runs **unreliable** and never blocks. A lost event has to be retransmitted, in order, holding up everything behind it. |
+| **Late join and host migration** | A client arriving with no baseline just gets a full keyframe. A warm backup already holds the whole world, so promotion continues it rather than replaying a log. |
+| **The desync gate** | Hashing the world each tick and comparing sequences is only possible because the world *is* a value at a tick. |
+
+The trade is real and worth stating: state-based replication costs more bandwidth in the steady case
+than firing an occasional event, and it requires your replicated types to be plain unmanaged structs
+so they can be diffed, packed and rewound. Delta compression, dormancy and AOI exist to buy that cost
+back — measured at roughly **600 bytes per client per tick**, flat across population, below.
+
+**Events still exist where events are the right answer.** Chat, one-shot effects, scoring, hit
+validation — anything that is genuinely a discrete occurrence rather than a fact about the world —
+goes through the messaging layer with reliable delivery. The distinction is deliberate: the world is
+state, and things that happen to it are messages.
+
+---
+
 ## What you get
 
 The whole set — the parts every netcode needs, and the parts that took the longest to get right.
@@ -79,7 +122,9 @@ game code changes between them.
 
 ### Simulation
 
-- **Deterministic tick-based model**, decoupled from render frame rate. Source-engine lineage.
+- **Deterministic tick-based model**, decoupled from render frame rate. The simulation advances in
+  fixed ticks and the renderer draws between them, which is what lets state be captured, compared
+  and rewound at an exact instant — see [state, not events](#state-not-events).
 - **Client-side prediction with rollback reconciliation** — rewind to the server's state, replay
   every unacknowledged input, arrive at the present. The replay window is bounded in real seconds,
   not ticks, so a 20 Hz project does not silently get 3× the replay of a 60 Hz one.
