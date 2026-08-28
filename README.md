@@ -11,8 +11,9 @@ The server replicates delta-compressed snapshots of the world against a baseline
 acknowledged — the model Quake established, Source refined and Unreal's property replication shares.
 [Almost every other feature here follows from that choice.](#state-not-events)
 
-A Rust core owns transport, area-of-interest, snapshot packing and framing, the wire protocol,
-lag-compensation history and clock control. A C# runtime owns the tick loop, prediction, rollback
+A Rust core owns transport, area-of-interest, snapshot packing and framing, the wire protocol, the
+whole of lag compensation — hitbox history, the interpolation ladder, every cast query and the
+anti-lag-switch clamp — and clock control. A C# runtime owns the tick loop, prediction, rollback
 and entity lifecycle. A Roslyn generator emits per-type Burst codecs, so replicated state is
 bit-packed without a line of hand-written serialization.
 
@@ -44,6 +45,8 @@ public override void ExecuteInput(NetShiftCharacterInput input, bool isResimulat
     Vector3 velocity = move * _speed;
     velocity.y = _verticalSpeed;
     _controller.Move(velocity * TickDeltaTime);
+
+    if (move.sqrMagnitude > 0.0001f) transform.rotation = Quaternion.LookRotation(move);
 }
 ```
 
@@ -166,11 +169,15 @@ addressing it, because the authority to do so was never a property of the packet
 
 The two ids move independently, which is what makes the model useful rather than merely tidy:
 
-- `GrantControl` / `RevokeControl` hand input authority to a player and take it back.
-- `TransferOwnership` moves authoritative simulation — to a client for a client-authoritative prop,
-  or to a headless shard worker for an AI swarm — **without** changing who is driving.
-- A shard can own a horde while the server still owns the players, and each side's entities
-  replicate through the same snapshot path.
+- `GrantControl` / `RevokeControl` hand input authority to a player and take it back, and broadcast
+  the change so every peer agrees on who is driving.
+- `TransferOwnership` reassigns the owner and tells everyone, **without** touching who controls it.
+  A player can keep driving a character whose ownership has moved.
+- The one place ownership currently changes where simulation *happens* is a shard: an entity assigned
+  with `AssignShardOwnership` is simulated on a headless worker, which sends its state back to the
+  server, which applies it and replicates it onward like anything else. That inbound path is
+  restricted to peers authenticated as shards — a client that owns an entity still cannot push state
+  for it, and [sharding is not finished](#where-netshift-fits).
 
 ### What this buys the netcode
 
@@ -179,8 +186,10 @@ This is not just an object model; the replication layer reads both fields every 
 - **Who predicts.** Prediction and rollback run only where the local peer `IsController`. Everyone
   else's copy of that entity is interpolated between snapshots instead. One field decides which of
   the two paths an entity takes on each machine.
-- **Who is authoritative.** `IsOwner` decides whose simulation result is the one that gets captured
-  into the snapshot. A shard-owned entity is captured by the shard and forwarded.
+- **Who simulates.** `OwnerId` names the peer whose simulation is authoritative, and it is
+  replicated in the spawn record so every peer knows. The server's packer does not filter on it —
+  it replicates whatever state the server holds — so an entity simulated elsewhere gets its state
+  back to the server first, and is then broadcast like any other.
 - **What is enforceable.** Because input authority is a server-side field rather than something the
   client asserts, validating it costs one comparison and cannot be bypassed by a malicious client.
 - **What survives disruption.** Sessions outliving connections is what makes a reconnect resume
@@ -211,7 +220,16 @@ game code changes between them.
   quantities continuous in time, so nothing is blended until you mark it — lerping a health total,
   an ammo count or an enum produces values the server never authored.
 - **Lag compensation** with historical OBB hitboxes and spatial hashing. The server rewinds targets
-  to the instant the shooter actually rendered.
+  to the instant the shooter actually rendered. The history, the rewind, and the ray, sphere,
+  capsule and overlap queries all run **inside the native core** — the managed side hands over a
+  tick and reads back hits. Being in the core rather than in Unity jobs is also why a future binding
+  on another engine inherits hit registration rather than rewriting it.
+- **An anti-lag-switch bound on how far back a client may reach.** A client tells the server which
+  instant it had on screen, and nothing about that claim is verifiable — stalling your uplink and
+  then claiming an old render tick is the classic exploit. So the claim is clamped against something
+  the server *measured*: that peer's own round-trip time. A 200 ms player keeps the compensation they
+  are owed; a 20 ms player claiming a 200 ms rewind does not get it. Per-peer and
+  latency-proportional, rather than one flat ceiling for everybody.
 - **The interpolation ladder is a wire contract, not a client preference.** Both sides run the same
   rungs — Catmull-Rom with four control points, lerp with two or three, hold with one — because if
   the server rewinds along a different curve than the client drew, shots are judged against geometry
@@ -251,12 +269,18 @@ game code changes between them.
   peer zero bytes and zero codec calls. A static world is free after the first keyframe.
 - **A per-peer byte budget** that defers rather than truncates: skipped entities keep their send
   history, their priority grows every tick they wait, and they overtake.
-- **Fragmentation** for payloads past the MTU, reassembled before a reader sees them.
-- **Zero hot-path GC.** Pre-allocated ring buffers, pooled messages, Burst-compiled codecs.
+- **Designed for zero managed allocation on the tick path** — pre-allocated ring buffers, pooled
+  messages, unmanaged state structs and Burst-compiled codecs. Stated as a design property rather
+  than a measured one on purpose: `GC.GetAllocatedBytesForCurrentThread` is a stub under the Boehm
+  collector the Unity editor embeds and returns a constant zero, so the benchmark suite publishes
+  **no** allocation metric rather than a column of zeroes that cannot fail. See
+  `GcAllocationCounterTests` for what was tried and why each option was rejected.
 
 ### Area of interest
 
-- **2D quadtree, 3D octree, and a hybrid**, rebuilt per tick.
+- **Three spatial modes**, selected per server and rebuilt each tick: `QuadTree2D` for top-down and
+  2D worlds, `QuadTree3D` for wide, shallow 3D worlds where a full octree buys nothing, and
+  `Octree3D` for genuinely volumetric ones.
 - **A three-rung distance rate ladder** rather than a near/far boolean — near every tick, mid, far —
   with hysteresis so entities on a boundary do not flicker in and out of view.
 - **Multiple observers per peer**, so a spectator, a camera or a squad view all contribute.
@@ -276,13 +300,13 @@ game code changes between them.
 
 Pluggable through `ITransport`. Ships with:
 
-| Transport | Notes |
-|---|---|
-| `RustNativeTransport` | UDP via netcode.io, **Secure mode only** — needs a connect token |
-| `SteamNetworkTransport` | Steam Networking Sockets over SDR, hiding player IPs |
-| `UnityRelayTransport` | Unity Relay allocations and join codes |
-| `MemoryTransport` | in-process, for tests and single-process play |
-| `MultiplexTransport` | fronts several backends on one server at once |
+| Transport | Status | Notes |
+|---|---|---|
+| `RustNativeTransport` | ready | UDP via netcode.io, **Secure mode only** — needs a connect token |
+| `MemoryTransport` | ready | in-process, for tests and single-process play |
+| `MultiplexTransport` | ready | fronts several backends on one server at once, and gives a client a second attachment during a handoff |
+| `UnityRelayTransport` | ready | Unity Relay allocations and join codes; compiled in when `com.unity.transport` is present |
+| `SteamNetworkTransport` | **not in this build** | Steam Networking Sockets over SDR, which is what hides player IPs. The managed transport is here, but its native half sits behind an optional Cargo feature that needs Valve's Steamworks SDK to link, and the shipped `netshift_core.dll` is built without it — so the Steam entry points are no-ops. Building it needs the SDK and a core rebuild. |
 
 ### Session continuity
 
@@ -352,16 +376,19 @@ configuration with the number: how many entities exist, how many of them a clien
 the tick rate and the world size all move the result, so they are printed beside it and the run is
 reproducible from the command in that file.
 
-**Configuration:** 1,000 entities in a 250 m cube, AOI on (30 m close / 60 m far), **~38 entities
-visible per client**, 300 measured ticks after 120 warm-up. AMD Ryzen 9 7900X, 24 logical cores.
+**Configuration:** AOI on (30 m close / 60 m far), **~38 entities visible per client in every row**,
+300 measured ticks after 120 warm-up, on an AMD Ryzen 9 7900X with 24 logical cores. The world grows
+with the entity count to hold density constant — a 250 m cube for the 1,000-entity rows, 315 m for
+the 2,000-entity one — so a client sees about the same number of entities however many exist. That
+is why per-client bandwidth barely moves down the table.
 
-| Clients | Tick rate | Tick budget used (median / p95) | Per client | Server egress |
-|---:|---:|---:|---:|---:|
-| 100 | 30 Hz | 12% / 25% | 142 kbit/s | 14 Mbit/s |
-| 500 | 30 Hz | 20% / 41% | 146 kbit/s | 73 Mbit/s |
-| **1,000** | **30 Hz** | **33% / 56%** | **145 kbit/s** | **145 Mbit/s** |
-| 1,000 | 60 Hz | 66% / 107% | 270 kbit/s | 270 Mbit/s |
-| 2,000 | 30 Hz | 78% / 114% | 152 kbit/s | 304 Mbit/s |
+| Clients | Entities | Tick rate | Tick budget used (median / p95) | Per client | Server egress |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 1,000 | 30 Hz | 12% / 25% | 142 kbit/s | 14 Mbit/s |
+| 500 | 1,000 | 30 Hz | 20% / 41% | 146 kbit/s | 73 Mbit/s |
+| **1,000** | **1,000** | **30 Hz** | **33% / 56%** | **145 kbit/s** | **145 Mbit/s** |
+| 1,000 | 1,000 | 60 Hz | 66% / 107% | 270 kbit/s | 270 Mbit/s |
+| 2,000 | 2,000 | 30 Hz | 78% / 114% | 152 kbit/s | 304 Mbit/s |
 
 **1,000 concurrent clients at 30 Hz on one desktop, at a third of the tick budget.** Bandwidth is
 roughly **600 bytes per client per tick, flat across population** — the cost scales with what a
@@ -369,7 +396,13 @@ client can *see*, not with how many exist.
 
 The p95 column is the one that decides it, because a server is judged on the ticks it misses. By
 that measure 1,000 @ 60 Hz and 2,000 @ 30 Hz both exceed budget, and are listed anyway rather than
-omitted. **Bandwidth binds before CPU in practice** — 145 Mbit/s of egress at the highlighted row.
+omitted.
+
+**Size the uplink deliberately rather than assuming CPU is the ceiling.** At the highlighted row the
+server is using a third of its tick budget while pushing 145 Mbit/s. Which of the two you run out of
+first is a property of your deployment, not of the library — these numbers put CPU saturation near
+2,500 clients and a gigabit link near 6,800, so on a constrained uplink bandwidth binds long before
+the tick budget does.
 
 > Regenerate rather than edit: `scripts/playmode_gate.sh run`. The committed report names the core
 > build it was measured against; if that hash no longer matches the shipped DLL, re-run before
