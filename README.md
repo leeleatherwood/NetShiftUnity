@@ -22,9 +22,10 @@ bit-packed without a line of hand-written serialization.
 
 > Server-authoritative movement with client-side prediction and lag compensation, in **77 lines**.
 
-Not "hello world in 77 lines" — everyone has that. This is the hard version: the server is the
-authority, the client predicts ahead so input feels instant, mispredictions roll back and replay,
-and the server rewinds hitboxes to what the shooter actually saw.
+That is the full loop, not a connection demo: the server is the authority, the client predicts ahead
+so input feels instant, mispredictions roll back and replay, and the server rewinds hitboxes to what
+the shooter actually saw. The 77 lines are the movement model, the state capture and restore, the
+reconciliation threshold, and the input pump — there is nothing else to write.
 
 ```csharp
 public override void ExecuteInput(NetShiftCharacterInput input, bool isResimulation)
@@ -177,7 +178,9 @@ architecture.
 
 Every figure below is generated into `ci/benchmarks/ccu_scaling.md` by the suite that produced it,
 with the machine, the Unity version and the exact build hash stamped alongside. Read the
-configuration with the number — a bare CCU figure is an invitation to be debunked.
+configuration with the number: how many entities exist, how many of them a client can actually see,
+the tick rate and the world size all move the result, so they are printed beside it and the run is
+reproducible from the command in that file.
 
 **Configuration:** 1,000 entities in a 250 m cube, AOI on (30 m close / 60 m far), **~38 entities
 visible per client**, 300 measured ticks after 120 warm-up. AMD Ryzen 9 7900X, 24 logical cores.
