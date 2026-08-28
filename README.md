@@ -69,19 +69,49 @@ spawning on authentication — and the gameplay code is identical either way.
 
 ## What you get
 
+The whole set — the parts every netcode needs, and the parts that took the longest to get right.
+
+### Modes
+
+One codebase, three ways to run it. `StartServer` for a dedicated build, `StartClient` for the
+machines connecting to it, `StartHost` for a server and client in one process. Nothing else in your
+game code changes between them.
+
 ### Simulation
 
 - **Deterministic tick-based model**, decoupled from render frame rate. Source-engine lineage.
 - **Client-side prediction with rollback reconciliation** — rewind to the server's state, replay
   every unacknowledged input, arrive at the present. The replay window is bounded in real seconds,
   not ticks, so a 20 Hz project does not silently get 3× the replay of a 60 Hz one.
+- **Snapshot interpolation for remote entities**, opt-in per field. Blending is only correct for
+  quantities continuous in time, so nothing is blended until you mark it — lerping a health total,
+  an ammo count or an enum produces values the server never authored.
 - **Lag compensation** with historical OBB hitboxes and spatial hashing. The server rewinds targets
   to the instant the shooter actually rendered.
 - **The interpolation ladder is a wire contract, not a client preference.** Both sides run the same
   rungs — Catmull-Rom with four control points, lerp with two or three, hold with one — because if
   the server rewinds along a different curve than the client drew, shots are judged against geometry
   the player never saw.
+- **Clock synchronisation.** The client runs a deliberate lead ahead of the server — one one-way
+  trip plus the server's input buffer depth — so its input for tick *N* arrives just before tick *N*
+  executes. A control loop eases the tick rate a few percent to hold that lead, with a hard snap
+  kept only for displacements too large to ease out.
+- **Input buffering with graceful starvation.** When a client goes quiet the server extrapolates
+  briefly, then holds so the character comes to rest, then re-derives the cursor — rather than
+  running into a wall on a stale command.
 - **Temporal smoothing** so corrections are absorbed visually rather than snapping.
+
+### Entities and ownership
+
+- **Spawn and despawn** replicated from the server, with a prefab registry per peer.
+- **Ownership and control are separate things.** The server owns the world; a client is granted
+  temporary authority to send input for a specific entity. `GrantControl`, `RevokeControl` and
+  `TransferOwnership` move each independently, and input for an entity you do not control is
+  rejected and logged rather than applied.
+- **Pooling with prewarm and decay**, spread across frames rather than stalling on a spike. An
+  LLAPI-owned coroutine host runs it, so this works without the high-level API.
+- **Prefab identity by manifest index**, hashed and exchanged at connect. A content mismatch refuses
+  the connection instead of spawning the wrong asset.
 
 ### Bandwidth
 
@@ -92,8 +122,8 @@ spawning on authentication — and the gameplay code is identical either way.
 - **Dormancy and elision.** An entity whose state has not changed since a peer's baseline costs that
   peer zero bytes and zero codec calls. A static world is free after the first keyframe.
 - **A per-peer byte budget** that defers rather than truncates: skipped entities keep their send
-  history, their priority grows every tick they wait, and they overtake. There is no id-ordered
-  `break` quietly starving high-numbered entities.
+  history, their priority grows every tick they wait, and they overtake.
+- **Fragmentation** for payloads past the MTU, reassembled before a reader sees them.
 - **Zero hot-path GC.** Pre-allocated ring buffers, pooled messages, Burst-compiled codecs.
 
 ### Area of interest
@@ -101,8 +131,18 @@ spawning on authentication — and the gameplay code is identical either way.
 - **2D quadtree, 3D octree, and a hybrid**, rebuilt per tick.
 - **A three-rung distance rate ladder** rather than a near/far boolean — near every tick, mid, far —
   with hysteresis so entities on a boundary do not flicker in and out of view.
+- **Multiple observers per peer**, so a spectator, a camera or a squad view all contribute.
 - **Backpressure is observable**: when a peer's visible set is truncated, the count is reported
   rather than silently dropped.
+
+### Messaging
+
+- **Typed messages over the same framing as state.** `SendMessage` to one connection,
+  `BroadcastMessage` to all, with `Reliable` and `Unreliable` send modes.
+- **Your own message types** — register a handler against a user-defined id and the router dispatches
+  it alongside the built-ins.
+- **One datagram per peer per tick.** Messages queued during a tick are packed together under the
+  MTU rather than sent individually.
 
 ### Transport
 
@@ -125,21 +165,23 @@ Pluggable through `ITransport`. Ships with:
   *before* leaving the origin.
 - **Authority generation fencing.** A monotonic counter rides in every datagram, so a superseded
   host is rejected on that basis alone — no consensus, no arbiter, no split brain.
-- **Admission is your decision, not the library's.** `INetShiftAdmissionAuthorizer` is null by
-  default; the library owns only the two things that are not a game's to get right — a handoff is
-  accepted only from the peer currently serving you, and a prefab manifest mismatch is refused.
+- **Admission is your decision.** `INetShiftAdmissionAuthorizer` is null by default; the library owns
+  only the two things that are not a game's to get right — a handoff is accepted only from the peer
+  currently serving you, and a prefab manifest mismatch is refused.
 
 ### Tooling and safety
 
 - **Packet-level recording and replay**, captured below the security filters so a capture includes
   traffic that was rejected. Replay drives the real server through a transport seam, not a fork.
-- **A desync gate** — order-independent world-state hashing, so replication regressions are caught
-  by comparing hash sequences rather than by a player noticing.
+- **A desync gate** — order-independent world-state hashing, so replication regressions are caught by
+  comparing hash sequences rather than by a player noticing.
 - **Security filtering** at the edge (per-IP rate and byte limits) and on content (payload ceilings,
   input rate, unknown message types), with strikes before a kick.
+- **Server-side hit validation** as a first-class message pair, so authoritative hit resolution has a
+  path that does not go through gameplay RPCs.
 - **Network condition simulation** — latency, jitter and loss over any inner transport.
-- **Prefab identity by manifest index**, hashed and exchanged at connect, so a content mismatch is
-  refused rather than spawning the wrong asset.
+- **Live statistics**: bytes and messages per tick and per second, connection count, entity count,
+  round-trip time, and the packing counters behind the bandwidth policy.
 
 ---
 
