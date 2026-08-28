@@ -384,7 +384,7 @@ generator and specific DOTS package versions. Standalone packages are planned on
 settles.
 
 ```bash
-git clone https://github.com/NetShift/NetShiftUnity.git
+git clone https://github.com/leeleatherwood/NetShiftUnity.git
 ```
 
 1. Open the folder in Unity **6000.3** or newer via Unity Hub.

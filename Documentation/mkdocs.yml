@@ -1,7 +1,7 @@
 site_name: NetShift
 site_description: Server-authoritative Unity netcode with client-side prediction, rollback and lag compensation.
-repo_url: https://github.com/NetShift/NetShiftUnity
-repo_name: NetShift/NetShiftUnity
+repo_url: https://github.com/leeleatherwood/NetShiftUnity
+repo_name: leeleatherwood/NetShiftUnity
 edit_uri: edit/main/Documentation/content/
 
 # Content lives in Documentation/content, NOT in a docs/ folder. /docs/ at the repo root is
@@ -75,4 +75,4 @@ nav:
 extra:
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/NetShift/NetShiftUnity
+      link: https://github.com/leeleatherwood/NetShiftUnity
