@@ -2,7 +2,7 @@
 
 | Framework | Version | Lines | Scope note |
 |---|---|---:|---|
-| **NetShift (HLAPI QuickStart)** | this repo | **156** | `Samples/QuickStart/`. Prediction + reconciliation + lag compensation. |
+| **NetShift (HLAPI QuickStart)** | this repo | **77** | `Samples/QuickStart/`. Prediction + reconciliation + lag compensation. |
 | NetShift (LLAPI only, no facade) | this repo | 132 | `Samples/LLAPIOnly/`. Same capability without the convenience layer. |
 | FishNet | main @ de19b5d | 213 | `Demos/Prediction/CharacterController/Scripts/CharacterControllerPrediction.cs`. Closest true like-for-like: first-party prediction, character movement. Excluded `MovingPlatform.cs` and `StaminaCanvas.cs` from the same demo as out of scope. |
 | Mirror | master @ ef348d3 | 131 | `Examples/BilliardsPredicted/`. NOT like-for-like: Mirror ships no character-movement prediction, so its nearest predicted sample is rigidbody billiards. Treat as an upper bound on 'what predicted code looks like in Mirror', not as the same task. |

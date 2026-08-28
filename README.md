@@ -1,124 +1,295 @@
 # NetShift for Unity
 
-![Unity](https://img.shields.io/badge/Unity-6+-black?style=flat-square&logo=unity)
-![License](https://img.shields.io/badge/License-MPL_2.0-blue.svg?style=flat-square)
-![Status](https://img.shields.io/badge/Status-Alpha-orange?style=flat-square)
+![Unity](https://img.shields.io/badge/Unity-6000.3%2B-black?style=flat-square&logo=unity)
+![License](https://img.shields.io/badge/runtime-MPL--2.0-blue.svg?style=flat-square)
+![Status](https://img.shields.io/badge/status-Alpha-orange?style=flat-square)
 
-> **Development State: Alpha**  
-> NetShift is currently under heavy development. The core architecture is functional, but it is **not yet production ready**. APIs are subject to change, and edge cases are still being ironed out. However, active testing, bug reports, and feedback are highly welcomed as the framework matures!
+**Server-authoritative netcode for Unity, with client-side prediction, rollback reconciliation and
+lag compensation.**
 
-This repository is the **Unity binding** of NetShift. The netcode engine itself is `netshift_core.dll`, shipped here as a binary and developed separately — a port to another engine is a new binding against an unchanged core, which is why this repo is named for the engine it targets rather than for the whole project.
+A Rust core owns transport, area-of-interest, snapshot packing and framing, the wire protocol,
+lag-compensation history and clock control. A C# runtime owns the tick loop, prediction, rollback
+and entity lifecycle. A Roslyn generator emits per-type Burst codecs, so replicated state is
+bit-packed without a line of hand-written serialization.
 
-NetShift is a custom, highly optimized, server-authoritative multiplayer netcode framework designed for Unity. Built from the ground up to integrate deeply with Unity's Data-Oriented Technology Stack (DOTS)—specifically utilizing `Unity.Collections`, `Unity.Jobs`, and the Burst compiler—NetShift is engineered to support fast-paced, competitive gameplay where precision and responsiveness are paramount.
+> **Alpha.** The architecture is functional and heavily tested, but this is not production-ready.
+> APIs are not stable and edge cases are still being found. Testing, bug reports and feedback are
+> genuinely welcome.
 
-Architecturally, NetShift adopts a deterministic, tick-based simulation model similar to the networking principles popularized by the Source engine. By strictly decoupling the network simulation tick rate from the client's rendering frame rate, the framework ensures consistent state calculation across all peers. 
+---
 
-## Quick Setup
+## The claim
 
-Because the NetShift ecosystem relies on custom C# Source Generators and specific DOTS package versions, the framework is currently distributed as a full Unity project. 
+> Server-authoritative movement with client-side prediction and lag compensation, in **77 lines**.
 
-> ⚠️ **Note on Standalone Packages:** While it is technically possible to manually extract the NetShift modules into an existing project today, the codebase is not yet mature or validated enough to support that workflow out-of-the-box. Official standalone releases (e.g., via GitHub Releases) are planned for the future once the core architecture fully stabilizes.
+Not "hello world in 77 lines" — everyone has that. This is the hard version: the server is the
+authority, the client predicts ahead so input feels instant, mispredictions roll back and replay,
+and the server rewinds hitboxes to what the shooter actually saw.
 
-1. **Clone the Repository:** 
-   ```bash
-   git clone https://github.com/NetShift/NetShiftUnity.git
-   ```
-2. **Open in Unity:** Open the cloned repository folder via Unity Hub using Unity **6000.3.19f1** (Unity 6) or newer.
-3. **Explore the Demo:** Navigate to `Assets/BATTLEOVERRIDE/NetShiftDemo/Scenes` for the CharacterController-based multiplayer demo, or `Assets/BATTLEOVERRIDE/NetShift/Samples/QuickStart` for the 77-line prediction sample.
-4. **Explore the Benchmarks:** Navigate to `Assets/BATTLEOVERRIDE/NetShiftBenchmarks/Benchmarks` to test raw framework performance (e.g., the Bouncing Cubes stress test).
+```csharp
+public override void ExecuteInput(NetShiftCharacterInput input, bool isResimulation)
+{
+    Vector3 move = new Vector3(input.Move.x, 0f, input.Move.y);
+    if (move.sqrMagnitude > 1f) move.Normalize();
 
-> **Connecting a client:** the native transport runs netcode.io in Secure mode, so a client needs a **ConnectToken** issued against the server's private key — set `RustNativeTransport.ConnectToken` before calling `ConnectClient()`. `StartHost` self-issues one for local play; a real deployment gets tokens from a login/matchmaker service via `netshift_generate_connect_token`.
+    _verticalSpeed = _controller.isGrounded
+        ? (input.Held(NetShiftButtons.Jump) ? _jumpSpeed : -1f)
+        : _verticalSpeed + _gravity * TickDeltaTime;
+
+    Vector3 velocity = move * _speed;
+    velocity.y = _verticalSpeed;
+    _controller.Move(velocity * TickDeltaTime);
+}
+```
+
+That method is the whole movement model. It runs three times per input — on the client the instant
+input is sampled, on the server when that input arrives, and on the client again for every tick
+replayed after a correction. Writing it once is what makes those three agree.
+
+`scripts/quickstart_ratchet.sh` fails the build if the sample grows past 77 non-comment lines, so
+the number stays true rather than being true on the day it was written.
+
+### How it compares
+
+| Framework | Lines | Same task? |
+|---|---:|---|
+| **NetShift** (HLAPI QuickStart) | **77** | prediction + reconciliation + lag compensation |
+| NetShift (LLAPI only, no facade) | 132 | same capability, without the convenience layer |
+| FishNet | 213 | **yes** — first-party prediction, character movement |
+| Mirror | 131 | **no** — ships no character prediction; nearest sample is rigidbody billiards |
+| Unity NGO | 266 | **no** — ships no client-side prediction; owner-authoritative movement |
+| Photon Fusion | not measured | SDK is account-gated with no public source to pin |
+
+Two of those rows are **not doing the same task**, and the table says so rather than letting a small
+number imply a fair fight. Generated by `scripts/comparison_measure.sh`, which fetches each
+competitor's own sample pinned to a commit — see `Documentation/content/_generated/comparison.md`
+for the exact files counted and excluded.
+
+---
+
+## What you get
+
+### Simulation
+
+- **Deterministic tick-based model**, decoupled from render frame rate. Source-engine lineage.
+- **Client-side prediction with rollback reconciliation** — rewind to the server's state, replay
+  every unacknowledged input, arrive at the present. The replay window is bounded in real seconds,
+  not ticks, so a 20 Hz project does not silently get 3× the replay of a 60 Hz one.
+- **Lag compensation** with historical OBB hitboxes and spatial hashing. The server rewinds targets
+  to the instant the shooter actually rendered.
+- **The interpolation ladder is a wire contract, not a client preference.** Both sides run the same
+  rungs — Catmull-Rom with four control points, lerp with two or three, hold with one — because if
+  the server rewinds along a different curve than the client drew, shots are judged against geometry
+  the player never saw.
+- **Temporal smoothing** so corrections are absorbed visually rather than snapping.
+
+### Bandwidth
+
+- **Snapshot + delta replication** with per-entity baselines. An entity absent from a peer's last
+  acknowledged frame is keyframed for that peer alone, not for everybody.
+- **Value-delta bit packing** — a delta encodes the *difference* behind a magnitude header, so a
+  quantized vector spends a small width header and only that many bits per component.
+- **Dormancy and elision.** An entity whose state has not changed since a peer's baseline costs that
+  peer zero bytes and zero codec calls. A static world is free after the first keyframe.
+- **A per-peer byte budget** that defers rather than truncates: skipped entities keep their send
+  history, their priority grows every tick they wait, and they overtake. There is no id-ordered
+  `break` quietly starving high-numbered entities.
+- **Zero hot-path GC.** Pre-allocated ring buffers, pooled messages, Burst-compiled codecs.
+
+### Area of interest
+
+- **2D quadtree, 3D octree, and a hybrid**, rebuilt per tick.
+- **A three-rung distance rate ladder** rather than a near/far boolean — near every tick, mid, far —
+  with hysteresis so entities on a boundary do not flicker in and out of view.
+- **Backpressure is observable**: when a peer's visible set is truncated, the count is reported
+  rather than silently dropped.
+
+### Transport
+
+Pluggable through `ITransport`. Ships with:
+
+| Transport | Notes |
+|---|---|
+| `RustNativeTransport` | UDP via netcode.io, **Secure mode only** — needs a connect token |
+| `SteamNetworkTransport` | Steam Networking Sockets over SDR, hiding player IPs |
+| `UnityRelayTransport` | Unity Relay allocations and join codes |
+| `MemoryTransport` | in-process, for tests and single-process play |
+| `MultiplexTransport` | fronts several backends on one server at once |
+
+### Session continuity
+
+- **Host migration.** A pre-designated warm backup already holds full state and continues the world
+  rather than restarting it. Clients hold the whole ordered succession list up front, because a dead
+  host cannot issue a handoff and a successor behind NAT cannot dial out.
+- **Server transfer.** A client is moved between servers mid-session, connecting to the destination
+  *before* leaving the origin.
+- **Authority generation fencing.** A monotonic counter rides in every datagram, so a superseded
+  host is rejected on that basis alone — no consensus, no arbiter, no split brain.
+- **Admission is your decision, not the library's.** `INetShiftAdmissionAuthorizer` is null by
+  default; the library owns only the two things that are not a game's to get right — a handoff is
+  accepted only from the peer currently serving you, and a prefab manifest mismatch is refused.
+
+### Tooling and safety
+
+- **Packet-level recording and replay**, captured below the security filters so a capture includes
+  traffic that was rejected. Replay drives the real server through a transport seam, not a fork.
+- **A desync gate** — order-independent world-state hashing, so replication regressions are caught
+  by comparing hash sequences rather than by a player noticing.
+- **Security filtering** at the edge (per-IP rate and byte limits) and on content (payload ceilings,
+  input rate, unknown message types), with strikes before a kick.
+- **Network condition simulation** — latency, jitter and loss over any inner transport.
+- **Prefab identity by manifest index**, hashed and exchanged at connect, so a content mismatch is
+  refused rather than spawning the wrong asset.
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  Your game                                              │
+├─────────────────────────────────────────────────────────┤
+│  HLAPI   NetShiftRunner, NetShiftPlayer, NetShiftPhysics│  ← convenience only
+├─────────────────────────────────────────────────────────┤
+│  LLAPI   peers, entities, prediction, spawning, codecs  │  ← every capability
+├─────────────────────────────────────────────────────────┤
+│  netshift_core.dll   transport, AOI, framing, lag-comp  │  ← engine-agnostic
+└─────────────────────────────────────────────────────────┘
+```
+
+**LLAPI is complete on its own.** A game can ship on the low-level API and never touch HLAPI. That
+is a product promise, not an internal preference — and it is a compile gate, not a claim:
+`Samples/LLAPIOnly` references `BATTLEOVERRIDE.NetShift.LLAPI` and **nothing else** while doing the
+entire flagship feature. It stops compiling the moment a capability leaks upward.
+
+**HLAPI adds no capability.** It is four files of defaults, wiring and MonoBehaviour lifecycle. If
+something needs to *compute*, that computation lives in LLAPI or the core and HLAPI calls it. The
+test: would a game have to reimplement this to live without HLAPI? Then it belongs in LLAPI.
+
+**The core is engine-agnostic.** Ticks, seconds, ids and plain numbers — no engine types, no frame
+semantics. A port to Godot or Unreal is a new LLAPI and HLAPI against an *unchanged* core, and a
+non-Unity game server (Go, C++, Rust, Java) can link the cdylib and supply the host contract itself.
+Unity's `FixedUpdate` cadence and `PhysicsScene` are properties of *this binding*, not of the
+architecture.
+
+---
+
+## Measured performance
+
+Every figure below is generated into `ci/benchmarks/ccu_scaling.md` by the suite that produced it,
+with the machine, the Unity version and the exact build hash stamped alongside. Read the
+configuration with the number — a bare CCU figure is an invitation to be debunked.
+
+**Configuration:** 1,000 entities in a 250 m cube, AOI on (30 m close / 60 m far), **~38 entities
+visible per client**, 300 measured ticks after 120 warm-up. AMD Ryzen 9 7900X, 24 logical cores.
+
+| Clients | Tick rate | Tick budget used (median / p95) | Per client | Server egress |
+|---:|---:|---:|---:|---:|
+| 100 | 30 Hz | 12% / 25% | 142 kbit/s | 14 Mbit/s |
+| 500 | 30 Hz | 20% / 41% | 146 kbit/s | 73 Mbit/s |
+| **1,000** | **30 Hz** | **33% / 56%** | **145 kbit/s** | **145 Mbit/s** |
+| 1,000 | 60 Hz | 66% / 107% | 270 kbit/s | 270 Mbit/s |
+| 2,000 | 30 Hz | 78% / 114% | 152 kbit/s | 304 Mbit/s |
+
+**1,000 concurrent clients at 30 Hz on one desktop, at a third of the tick budget.** Bandwidth is
+roughly **600 bytes per client per tick, flat across population** — the cost scales with what a
+client can *see*, not with how many exist.
+
+The p95 column is the one that decides it, because a server is judged on the ticks it misses. By
+that measure 1,000 @ 60 Hz and 2,000 @ 30 Hz both exceed budget, and are listed anyway rather than
+omitted. **Bandwidth binds before CPU in practice** — 145 Mbit/s of egress at the highlighted row.
+
+> Regenerate rather than edit: `scripts/playmode_gate.sh run`. The committed report names the core
+> build it was measured against; if that hash no longer matches the shipped DLL, re-run before
+> quoting it.
+
+---
+
+## Getting started
+
+NetShift ships as a full Unity project rather than a package, because it depends on a Roslyn source
+generator and specific DOTS package versions. Standalone packages are planned once the architecture
+settles.
+
+```bash
+git clone https://github.com/NetShift/NetShiftUnity.git
+```
+
+1. Open the folder in Unity **6000.3** or newer via Unity Hub.
+2. **NetShift → Samples → Build QuickStart Scene**, then open `QuickStart.unity` and press Play.
+   WASD moves, Space jumps.
+3. Read `Assets/BATTLEOVERRIDE/NetShift/Samples/QuickStart/` — two files, 77 lines.
+4. For the low-level path, read `Samples/LLAPIOnly/` — same capability, no facade.
+5. `Assets/BATTLEOVERRIDE/NetShiftDemo/Scenes` has a CharacterController multiplayer demo;
+   `NetShiftBenchmarks/` has the stress scenes.
+
+**Connecting a real client:** the native transport runs netcode.io in Secure mode, so a client needs
+a **ConnectToken** issued against the server's private key. Set `RustNativeTransport.ConnectToken`
+before `ConnectClient()`. `StartHost` self-issues one for local play; a real deployment mints them
+in a login or matchmaker service.
+
+### Writing your own state and input
+
+Replicated types are plain unmanaged structs implementing `IStateData` or `IInputData`. The
+generator finds them and emits the codec — you write no serialization. `NetShiftCharacterInput` and
+`NetShiftCharacterState` ship with the library and cover the common case, so you can put this off.
+
+Bools need `[MarshalAs(UnmanagedType.U1)]`: a C# `bool` is four bytes marshalled and one byte to the
+core, and the generator refuses to emit a codec without an explicit width rather than let the two
+layouts disagree silently. You get diagnostic `NSG001` at compile time, naming the member.
 
 ### Developer scripts
 
 | Script | Purpose |
 |---|---|
-| `build_netshift_core.ps1` | Builds the Rust core in release and deploys the DLL/PDB to `Assets/Plugins`. |
-| `build_source_generators.ps1` | Builds the Roslyn analyzer in release and copies it into the package. |
-| `verify_compile.sh` | Compiles every assembly with Unity's own Roslyn without opening the Editor — including the **player** (`#else` `DllImport`) branch, which Unity's recorded response files never cover. |
+| `verify_compile.sh` | Compiles every assembly with Unity's Roslyn without opening the Editor — including the **player** `DllImport` branch that Unity's recorded response files never cover |
+| `scripts/playmode_gate.sh` | Runs the PlayMode suites and writes a receipt only for a fully green run |
+| `scripts/quickstart_ratchet.sh` | Fails if the QuickStart grows past its line budget |
+| `scripts/artifact_stamp.sh` | Verifies the committed binaries are the ones that were stamped |
+| `scripts/docs_sync.sh` | Regenerates every published number from the script that gates it |
+| `build_source_generators.ps1` | Builds the Roslyn generator in Release and deploys it |
 
-## Core Philosophy
+---
 
-At the heart of NetShift is a strict architectural separation between the **Player (Session)** and the **Character (Entity)**, underpinned by a rigid distinction between **Ownership** and **Control**:
+## Where NetShift fits
 
-* **Ownership vs. Control:** In NetShift, the Server acts as the ultimate **Owner** of the game world, maintaining the absolute truth regarding physics, positions, and interactions. A connected Client is treated simply as a **Controller**—a peer granted the temporary privilege to send inputs to a specific entity. If a client predicts an impossible or invalid action, the Server's authoritative simulation will seamlessly override and correct the client's local state.
+**Built for:** competitive first- and third-person shooters, multiplayer brawlers and arena combat,
+fast action RPGs and 3D MOBAs, and physics-precise sports and racing — anywhere milliseconds matter,
+anti-cheat matters, and combat has to feel fair.
 
-* **Snapshot / Command Architecture:** The framework is built on a deterministic Snapshot and Command model, mirroring the networking paradigms found in modern competitive engines like Source. This approach ensures that highly dynamic gameplay events are resolved fairly, predictably, and consistently across all connected clients.
+**Works well for:** co-op PvE and survival, top-down twin-stick shooters. You may not need every
+anti-cheat and rewind feature, but the smoothness comes free.
 
-## Key Features & Systems
+**Look elsewhere for:** physics sandboxes with thousands of cascading joint and constraint
+interactions — lag compensation here rewinds discrete historical states, not generalized rigidbody
+graphs. Turn-based, strategy and casual games do not need a deterministic tick model at all and are
+better served by event-driven RPCs.
 
-* **Server-Auth Core:** Operates on a strict client-server model where the server holds absolute authority over game state, inherently preventing malicious clients from injecting invalid physics or coordinates.
+**Larger worlds:** the shooter tier is the target today and is measured above. A 10 Hz MMO tier is
+an explicit design goal — the rate ladder and sparse per-peer structures exist so it does not need a
+rewrite — but sharding is not finished. The blocker is federation, not process topology: the core is
+already many-authorities-per-process, and what is missing is cross-node AOI, entity handover with
+continuity, and a shared tick epoch.
 
-* **State-Based Design (Snapshot & Delta Replication):** Uses continuous world state snapshots paired with highly compressed delta updates, minimizing bandwidth without sacrificing simulation accuracy.
+---
 
-* **Advanced State Compression & Packing:** Utilizes Protocol Buffer style Varints, range-bounded bit packing, dynamic fixed buffers, and unmanaged string containers to minimize replication overhead. These optimizations are automatically resolved via compile-time source generation to guarantee zero-allocation state serialization inside Burst.
+## Requirements
 
-* **Client-Side Movement Prediction & Reconciliation:** Predicts movement instantly on the client to guarantee a responsive feel. Upon receiving authoritative state updates, the client continuously rewinds time, reconciles to the server's absolute truth, and instantly forward-simulates all unacknowledged inputs back to the present frame.
+- Unity **6000.3** or newer
+- Windows for the shipped `netshift_core.dll` (other platforms need a core build for that target)
+- Packages: Burst, Collections, Mathematics, Unity Transport
 
-* **Burst-Compiled Sub-Tick Hitbox Rewinding:** Utilizes historical OBB (Oriented Bounding Box) tracking and spatial hashing grids, allowing the server to rewind the physical state of the world to the exact millisecond a client pulled the trigger, completely neutralizing latency for hit detection.
+---
 
-* **Client-Side Projectile Prediction:** Tracks the exact server frame the client fired a projectile, instantly forward-simulating the trajectory on the server so that both client and server are 100% physically synced upon instantiation *(note: demo implementation pending)*.
+## Licensing
 
-* **DOTS-Driven Architecture:** Deeply integrated with Unity's `Unity.Collections`, `Unity.Jobs`, and the Burst Compiler. Memory layouts rely on strict, unmanaged data contracts ensuring blisteringly fast iteration and state serialization.
+**The Unity runtime in this repository — `Assets/BATTLEOVERRIDE/NetShift/`, both LLAPI and HLAPI,
+plus the source generator — is [MPL-2.0](LICENSE).** Use it, ship it, fork it.
 
-* **Zero Hot-Path Garbage Collection:** By utilizing massive pre-allocated ring buffers and generational message pooling, NetShift is aggressively designed to eliminate runtime GC spikes during active gameplay.
-
-* **Rust Native Core:** The netcode engine is a Rust `cdylib` (`netshift_core.dll`) owning transport, area-of-interest, snapshot packing and framing, the wire protocol, lag-compensation history and rewind clamping, clock control and authority fencing. It is engine-agnostic — ticks, seconds and ids, no engine types — and this Unity runtime is one host binding of it. The core is closed, source-available to customers; this binding is MPL-2.0.
-
-* **Transport Agnostic:** The core engine operates through a clean abstraction layer (`ITransport`), allowing developers to swap underlying socket implementations at will. It currently ships with **UDP (RustNativeTransport)**, **Steam Networking Sockets over SDR**, **Unity Relay** and **MemoryTransport**, plus a zero-allocation **MultiplexTransport** that fronts several backends on one server at once.
-
-* **Distributed Shard Architecture (WIP):** Built with scalability in mind. The main authoritative server can assign entity ownership to headless worker nodes ("Shards"), seamlessly offloading massive AI swarms or physics calculations *(note: currently work-in-progress)*.
-
-* **Area of Interest (AOI) & Network LOD:** Implements highly performant 2D QuadTrees, Hybrid 3D QuadTrees and 3D Octrees to dynamically cull entities outside a player's spatial awareness. Deeply integrated with Network Level of Detail (LOD) to progressively lower update frequencies for distant entities, saving massive amounts of bandwidth.
-
-## Ideal Use Cases
-
-### 🥇 The Ideal Use Case
-NetShift is engineered for games where **milliseconds matter**, **anti-cheat is critical**, and **combat must feel perfectly responsive and fair**. 
-
-* **Competitive First-Person & Third-Person Shooters:** (e.g., *CS:GO, Valorant, Apex Legends*). Hitbox rewinding ensures bullets hit their marks regardless of ping, and CSP makes movement feel instantly snappy.
-
-* **Multiplayer Brawlers & Arena Combat Games:** Games that require extreme precision, fast reactions, and zero tolerance for teleporting or rubber-banding, especially when supporting more than two players where traditional peer-to-peer rollback becomes unstable.
-
-* **Fast-Paced Action RPGs & 3D MOBAs:** (e.g., *Smite, Deadlock, V Rising*). Strict server authority prevents cooldown hacks and speed hacking, while continuous state deltas keep all players perfectly synced in chaotic team fights.
-
-* **Fast-Paced Racing & Sports Games:** (e.g., *Rocket League*). Vehicles colliding at high speeds demand exact millisecond precision, and the snapshot/rollback model ensures physical interactions are resolved fairly without severe rubber-banding.
-
-### 🥈 Good Fits (Potentially Over-Engineered)
-These games don't strictly *require* all of NetShift's advanced anti-cheat or hitbox features, but would still benefit massively from the smooth networking.
-
-* **Co-op PvE / Survival Games:** (e.g., *Left 4 Dead, Rust*). NetShift's distributed "Shard" architecture makes it highly viable here, as the server can offload massive zombie hordes to dedicated AI workers while still keeping player movement perfectly predicted.
-
-* **Top-Down Twin-Stick Shooters:** Movement and shooting will feel flawless, even if extreme 3D hitbox rewinding isn't fully utilized.
-
-### 🛑 The Wrong Tool For The Job
-Thanks to Burst and Unity's Job System, NetShift is exceptionally performant. The reasons to avoid it are **architectural** rather than performance-based. NetShift enforces strict data contracts (unmanaged structs) and decouples rollback from general-purpose physics, which isn't the right fit for every genre.
-
-* **Physics Sandboxes:** (e.g., *Garry's Mod, Besiege*). NetShift's lag compensation relies on discrete historical states (like `HistoricalOBB`) rather than generalized rigidbodies with joints, forces, and constraints. Syncing thousands of cascading physics interactions natively requires a different architectural approach (often Distributed/Client Authority) rather than strict server-side rewinds.
-
-* **True MMORPGs (Thousands of players in one zone):** MMOs require massive world partitioning (Area of Interest management) and relaxed tick rates. NetShift’s tightly coupled tick loops and rigid snapshot broadcasting are architecturally designed for match-based or arena-sized sessions, not seamlessly replicating a dense world to 1,000+ players simultaneously.
-
-* **Turn-Based, Strategy, or Casual Mobile Games:** (e.g., *Hearthstone, Civilization, Clash of Clans*). A deterministic tick-based simulation model is completely unnecessary here. These games are much better suited for traditional event-driven RPCs (Remote Procedure Calls) or simple HTTP request/response models to save massive amounts of complexity.
-
-## Roadmap (Alpha & Beyond)
-
-Because NetShift is in active development, there are several major features on the horizon:
-
-* **Quality of Life (QoL) Components:** Building high-level wrappers and pre-made components to significantly reduce developer overhead and friction when setting up basic entities.
-
-* **Client-Side Projectile Prediction:** Tracking exact server firing frames and forward-simulating projectile trajectories so clients and servers are 100% physically synced upon instantiation.
-
-* **Standalone Packages:** Transitioning from a monolithic Unity project distribution to modular, standalone packages available via GitHub Releases once the architecture stabilizes.
-
-* **Additional Benchmarks:** Expanding the benchmark suite to include more complex stress tests and scenarios (e.g., high entity counts and heavy lag compensation queries).
-
-* **Demo Improvements:** Continuously upgrading the NetShiftDemo with more diverse gameplay examples, robust features, and comprehensive showcases of the framework's capabilities.
-
-## License
-
-The Unity runtime in this repository — `Assets/BATTLEOVERRIDE/NetShift/`, both LLAPI and HLAPI — is
-licensed under the **Mozilla Public License 2.0**. See [LICENSE](LICENSE).
-
-`netshift_core.dll` is **not** covered by that licence. The netcode engine is closed and
+**`netshift_core.dll` is not covered by that licence.** The netcode engine is closed and
 source-available to customers; the binary is redistributed here so this runtime is usable, and is
 governed by its own terms.
+
+That split is not arbitrary. "Is this engine-agnostic?" and "is this the protectable part?" turn out
+to be the same question — and the half that must stay open is engine glue, which anyone porting to
+another engine would rewrite anyway.

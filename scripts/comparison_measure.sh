@@ -79,8 +79,20 @@ measure() { # $1=label  $2=version/ref  $3=note  $4...=urls
 echo "Measuring. This fetches from three public repositories; it needs network access." >&2
 
 # NetShift: measured locally, not fetched.
-ns_qs="$(count_lines $(find Assets/BATTLEOVERRIDE/NetShift/Samples/QuickStart -name '*.cs'))"
-ns_ll="$(count_lines $(find Assets/BATTLEOVERRIDE/NetShift/Samples/LLAPIOnly -name '*.cs'))"
+#
+# `-not -path '*/Editor/*'` is load-bearing and matches scripts/quickstart_ratchet.sh, which this
+# table claims below to share a rule with. It did not: the ratchet excludes Editor tooling and this
+# did not, so QuickStart was published as 156 lines while the gated number was 77 - the difference
+# being QuickStartSceneBuilder.cs, a 119-line editor menu item that builds the sample scene and
+# that no user writes or reads.
+#
+# It made NetShift look WORSE than it is (156 against FishNet's 213 rather than 77), which is the
+# less important half. The real problem was that the comparison stopped being like-for-like while
+# still asserting it was: every competitor row is hand-curated down to gameplay code - the FishNet
+# row explicitly drops MovingPlatform.cs and StaminaCanvas.cs - so counting our own editor tooling
+# compared two different things and invited exactly the debunk this table exists to pre-empt.
+ns_qs="$(count_lines $(find Assets/BATTLEOVERRIDE/NetShift/Samples/QuickStart -name '*.cs' -not -path '*/Editor/*'))"
+ns_ll="$(count_lines $(find Assets/BATTLEOVERRIDE/NetShift/Samples/LLAPIOnly -name '*.cs' -not -path '*/Editor/*'))"
 ROWS+=("| **NetShift (HLAPI QuickStart)** | this repo | **$ns_qs** | \`Samples/QuickStart/\`. Prediction + reconciliation + lag compensation. |")
 ROWS+=("| NetShift (LLAPI only, no facade) | this repo | $ns_ll | \`Samples/LLAPIOnly/\`. Same capability without the convenience layer. |")
 
