@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Networking.Transport;
 using Unity.Networking.Transport.Relay;
+using Unity.Networking.Transport.Utilities;
 using UnityEngine;
 using BATTLEOVERRIDE.NetShift.LLAPI.Entities;
 using System.Buffers;
@@ -117,6 +118,38 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
         // This accounts for UTP headers, Relay wrapper headers, and IPv6 overhead,
         // preventing large Unreliable packets (like State Snapshots) from being silently dropped.
         private const int MTU_SAFE_THRESHOLD = 1000;
+        private long sendAttempts, sendBytes, sendBeginFailures, sendEndFailures, largeUnreliable;
+        private int lastSendFailure;
+        private long reliableDeferred, reliableRetried, reliableClosedDiscards, reliableHardFailures;
+        private int reliablePeakPending;
+        public string DescribeSendResults() => $"attempts={sendAttempts} bytes={sendBytes} beginFailures={sendBeginFailures} endFailures={sendEndFailures} lastError={lastSendFailure} largeUnreliable={largeUnreliable} reliableDeferred={reliableDeferred} reliableRetried={reliableRetried} reliablePeakPending={reliablePeakPending} reliableClosedDiscards={reliableClosedDiscards} reliableHardFailures={reliableHardFailures} clientAcceptRecoveries={m_ClientAcceptRecoveries} clientInboundRejected={m_ClientInboundRejected}";
+
+        // Reliable backpressure. UTP refuses a reliable payload with NetworkSendQueueFull (-5) when its driver send
+        // queue (BeginSend) or the ReliableSequenced window (EndSend; default 32 packets) is full. That payload is not
+        // lost to the caller: a pooled copy waits here, per connection, and every later reliable send to that connection
+        // queues behind it so the reliable order is the call order. Poll retries after the driver update has processed
+        // acknowledgements. Once UTP accepts a payload, its own reliable stage owns resending; the copy is released
+        // at once. A fragmented payload refused part-way is retried whole: the receiver's fragmentation stage drops
+        // the incomplete prefix when the retried First fragment arrives.
+        // The backlog is bounded by an explicit hard failure (the connection is closed and reported Disconnected),
+        // never by evicting or skipping a payload. Any other send error on a connected handle fails the same way.
+        private const int MaxPendingReliableMessages = 4096;
+        private const long MaxPendingReliableBytes = 8L * 1024 * 1024;
+        private const int SendQueueFull = -5; // Error.StatusCode.NetworkSendQueueFull
+        private sealed class PendingReliable
+        {
+            internal readonly Queue<(byte[] Buffer, int Count)> Payloads = new Queue<(byte[] Buffer, int Count)>();
+            internal long Bytes;
+        }
+        private readonly Dictionary<uint, PendingReliable> m_PendingReliable = new Dictionary<uint, PendingReliable>();
+        private enum ReliableAttempt { Accepted, Wait, Closed, Failed }
+
+        private void ObserveLargeUnreliable(int count)
+        {
+            if (count <= MTU_SAFE_THRESHOLD) return;
+            if (++largeUnreliable == 1)
+                LogShift.LogWarning($"[UnityRelayTransport] Unreliable packet exceeds advisory {MTU_SAFE_THRESHOLD}-byte threshold ({count} bytes). This does not establish a dropped packet; send results and cumulative count are in NetShiftTiming diagnostics.");
+        }
         
 
 
@@ -126,6 +159,8 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
         private RelayServerData m_RelayServerData;
         private bool m_HasRelayData = false;
 
+        private bool m_ClientConnected;
+        private int m_ClientAcceptRecoveries, m_ClientInboundRejected;
         private bool m_IsServer;
         private bool m_IsActive;
 
@@ -135,7 +170,18 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
         private readonly List<TransportEvent> pendingEvents = new List<TransportEvent>();
 
+        // Set once Poll observes Relay's terminal AllocationInvalid status. The allocation is gone
+        // service-side, so nothing may update or send through this driver again before Shutdown.
+        private bool m_AllocationInvalid;
+
+        // Test seam, assigned by reflection: replaces the driver's Relay status so a loopback fixture
+        // can drive Poll's terminal branch without a live allocation. Shutdown clears it.
+        private Func<RelayConnectionStatus> m_RelayStatusOverride;
+
         public override bool IsActive => m_IsActive;
+        // A listening host may lose its allocation before accepting any handle, so no
+        // Disconnected event exists to notify the session. Read this after Poll returns.
+        public bool AllocationInvalid => m_AllocationInvalid;
         public override string TransportName => m_HasRelayData ? "Unity Relay (UTP)" : "Unity Transport (UTP)";
 
         public void SetRelayServerData(RelayServerData relayData)
@@ -183,6 +229,8 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
             {
                 if (m_Driver.Bind(NetworkEndpoint.AnyIpv4) != 0)
                     LogShift.LogError("Failed to bind UTP Client Driver for Relay.");
+                else if (m_Driver.Listen() != 0)
+                    LogShift.LogError("Failed to initialize UTP client connection acceptance.");
                 else
                 {
                     var conn = m_Driver.Connect();
@@ -198,6 +246,8 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                 var endpoint = NetworkEndpoint.Parse(Address, Port);
                 if (m_Driver.Bind(NetworkEndpoint.AnyIpv4) != 0)
                     LogShift.LogError("Failed to bind UTP Client Driver.");
+                else if (m_Driver.Listen() != 0)
+                    LogShift.LogError("Failed to initialize UTP client connection acceptance.");
                 else
                 {
                     var conn = m_Driver.Connect(endpoint);
@@ -214,18 +264,22 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
         private void InitializeDriver()
         {
-            if (m_HasRelayData)
+            m_ClientConnected = false;
+            m_ClientAcceptRecoveries = m_ClientInboundRejected = 0;
+            var settings = new NetworkSettings();
+            try
             {
-                // NetworkDriver.Create(RelayNetworkParameter) does not exist in the installed UTP
-                // version (2.7.3) - relay parameters are attached to NetworkSettings instead.
-                var settings = new NetworkSettings();
-                settings.WithRelayParameters(ref m_RelayServerData);
+                // Menu payloads can exceed UTP's default 4 KiB. Cover NetShift's
+                // 16 KiB general-message limit plus the datagram envelope.
+                settings.WithFragmentationStageParameters(payloadCapacity: 32 * 1024);
+                // A joiner staging a large Tribes map stalls its main thread for many seconds; UTP's default
+                // 30 s silence limit dropped such joiners in the 4-player group smoke. The LLAPI player timeout
+                // (PlayerTimeoutTicks, 120 s) still bounds a genuinely dead peer.
+                settings.WithNetworkConfigParameters(disconnectTimeoutMS: 90000);
+                if (m_HasRelayData) settings.WithRelayParameters(ref m_RelayServerData);
                 m_Driver = NetworkDriver.Create(settings);
             }
-            else
-            {
-                m_Driver = NetworkDriver.Create();
-            }
+            finally { settings.Dispose(); }
 
             m_ReliablePipeline = m_Driver.CreatePipeline(typeof(FragmentationPipelineStage), typeof(ReliableSequencedPipelineStage));
             m_UnreliablePipeline = NetworkPipeline.Null;
@@ -242,10 +296,22 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
         public override void Shutdown()
         {
-            if (!m_IsActive) return;
-
             m_IsActive = false;
-            m_Driver.Dispose();
+            // A failed Bind/Listen still owns a driver and persistent lists.
+            // Also flush disconnects before disposing a healthy session, so a
+            // remote client need not wait for the transport's timeout on rehost.
+            if (m_Driver.IsCreated)
+            {
+                // An invalid Relay allocation has no remote left to flush disconnects to.
+                if (!m_AllocationInvalid)
+                {
+                    if (m_Connections.IsCreated)
+                        for (int i = 0; i < m_Connections.Length; i++)
+                            if (m_Connections[i].IsCreated) m_Driver.Disconnect(m_Connections[i]);
+                    m_Driver.ScheduleUpdate().Complete();
+                }
+                m_Driver.Dispose();
+            }
             
             if (m_Connections.IsCreated) m_Connections.Dispose();
             if (m_StaleConnections.IsCreated) m_StaleConnections.Dispose();
@@ -255,11 +321,14 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                 pendingEvents[i].Dispose();
             }
             pendingEvents.Clear();
+            ReleaseAllPendingReliable();
             m_RttMonitor.Clear();
             m_ConnectionTokens = null;
             m_ConnectionIds = null;
             m_NextConnectionId = 1;
             m_HasRelayData = false;
+            m_AllocationInvalid = false;
+            m_RelayStatusOverride = null;
         }
 
         public override void Poll(List<TransportEvent> events)
@@ -269,15 +338,26 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
             m_Driver.ScheduleUpdate().Complete();
 
-            // Client-side Ping execution. Connection 0's NetShift id is always 0 too (see
-            // AddConnection's isClientLink parameter), so the tracker is keyed the same way.
-            if (!m_IsServer && m_Connections.Length > 0 && m_Connections[0].IsCreated)
+            // Relay reports a timed-out or missing allocation as AllocationInvalid. r148c: UTP raised no
+            // Disconnect for over a minute afterwards while the server re-kicked the same connection every tick.
+            // NotEstablished (still binding) is not terminal and stays on the ordinary path.
+            if (IsRelayAllocationInvalid())
             {
+                EndInvalidAllocation(events);
+                return;
+            }
+
+            // Each endpoint measures its own RTT. Server snapshot retries must
+            // not use the initial 50ms default forever on a real Relay link.
+            for (int i = 0; i < m_Connections.Length; i++)
+            {
+                if (!m_Connections[i].IsCreated) continue;
+                int connectionId = (int)m_ConnectionIds[i];
                 float time = Time.realtimeSinceStartup;
-                if (m_RttMonitor.ShouldSendPing(0, time))
+                if (m_RttMonitor.ShouldSendPing(connectionId, time))
                 {
-                    uint sequence = m_RttMonitor.RecordPingSent(0, time);
-                    if (m_Driver.BeginSend(m_UnreliablePipeline, m_Connections[0], out var writer) == 0)
+                    uint sequence = m_RttMonitor.RecordPingSent(connectionId, time);
+                    if (m_Driver.BeginSend(m_UnreliablePipeline, m_Connections[i], out var writer) == 0)
                     {
                         writer.WriteByte(1); // 1 = Ping Request
                         writer.WriteUInt(sequence);
@@ -286,13 +366,33 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                 }
             }
 
-            if (m_IsServer)
+            // UTP 2.6 can finish our outgoing handle as "incoming" when MTU/data
+            // overtakes ConnectionAccept: SimpleConnectionLayer has not set IsLocal.
+            // Client Listen prevents the driver's pre-Poll auto-disconnect; drain
+            // that exact handle here, before data and before another driver update
+            // can reinitialize its reliable pipeline. No new inbound peer is admitted.
+            NetworkConnection accepted;
+            while ((accepted = m_Driver.Accept()) != default)
             {
-                NetworkConnection c;
-                while ((c = m_Driver.Accept()) != default)
+                if (m_IsServer)
                 {
-                    uint newId = AddConnection(c);
+                    uint newId = AddConnection(accepted);
                     pendingEvents.Add(TransportEvent.Connected(newId));
+                }
+                else if (m_Connections.Length == 1 && accepted == m_Connections[0] &&
+                    (m_HasRelayData || m_Driver.GetRemoteEndpoint(accepted) == NetworkEndpoint.Parse(Address, Port)))
+                {
+                    if (!m_ClientConnected)
+                    {
+                        m_ClientAcceptRecoveries++;
+                        m_ClientConnected = true;
+                        pendingEvents.Add(TransportEvent.Connected(m_ConnectionIds[0], m_ConnectionTokens[0]));
+                    }
+                }
+                else
+                {
+                    m_ClientInboundRejected++;
+                    m_Driver.Disconnect(accepted);
                 }
             }
 
@@ -307,6 +407,11 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
                     if (cmd == NetworkEvent.Type.Connect)
                     {
+                        if (!m_IsServer)
+                        {
+                            if (m_ClientConnected) continue;
+                            m_ClientConnected = true;
+                        }
                         m_RttMonitor.SetDefaultRtt((int)connId);
                         pendingEvents.Add(TransportEvent.Connected(connId, m_ConnectionTokens[i]));
                     }
@@ -329,7 +434,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
                             pendingEvents.Add(TransportEvent.DataReceived(connId, new ArraySegment<byte>(buffer, 0, size), m_ConnectionTokens[i]));
                         }
-                        else if (header == 1) // 1 = Ping Request (Server receives this)
+                        else if (header == 1) // 1 = Ping Request
                         {
                             uint sequence = stream.ReadUInt();
 
@@ -340,7 +445,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                                 m_Driver.EndSend(writer);
                             }
                         }
-                        else if (header == 2) // 2 = Pong Response (Client receives this)
+                        else if (header == 2) // 2 = Pong Response
                         {
                             uint sequence = stream.ReadUInt();
                             m_RttMonitor.RecordPongReceived((int)connId, sequence, Time.realtimeSinceStartup);
@@ -348,6 +453,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                     }
                     else if (cmd == NetworkEvent.Type.Disconnect)
                     {
+                        ReleasePendingReliable(connId);
                         m_RttMonitor.RemoveConnection((int)connId);
                         pendingEvents.Add(TransportEvent.Disconnected(connId, m_ConnectionTokens[i]));
                         m_StaleConnections.Add(i); 
@@ -358,7 +464,58 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                 }
             }
 
+            // This update processed acknowledgements; resume each connection's deferred reliable payloads in order.
+            RetryPendingReliable();
+
             CleanUpStaleConnections();
+
+            events.AddRange(pendingEvents);
+            pendingEvents.Clear();
+        }
+
+        private bool IsRelayAllocationInvalid()
+        {
+            if (m_RelayStatusOverride != null) return m_RelayStatusOverride() == RelayConnectionStatus.AllocationInvalid;
+            // A direct driver has no Relay layer to ask.
+            return m_HasRelayData && m_Driver.GetRelayConnectionStatus() == RelayConnectionStatus.AllocationInvalid;
+        }
+
+        /// <summary>
+        /// Surfaces a terminal Relay allocation loss exactly once: every live handle is reported through
+        /// the ordinary Disconnected event with its own id and token, as the Disconnect branch in Poll
+        /// does, and the transport goes inactive so later Poll/Send/Broadcast/Disconnect calls never touch
+        /// the invalid driver. Undelivered driver events (including data) are discarded with the driver;
+        /// no pooled payload is rented for them. The driver and lists remain owned by Shutdown.
+        /// </summary>
+        private void EndInvalidAllocation(List<TransportEvent> events)
+        {
+            m_IsActive = false;
+            m_AllocationInvalid = true;
+            // Retained events have not transferred to a caller. Release any pooled
+            // payload and discard stale gameplay before publishing terminal notices.
+            int reported = 0;
+            for (int i = 0; i < pendingEvents.Count; i++)
+            {
+                if (pendingEvents[i].Type == TransportEventType.Disconnected)
+                { events.Add(pendingEvents[i]); reported++; }
+                else pendingEvents[i].Dispose();
+            }
+            pendingEvents.Clear();
+            ReleaseAllPendingReliable();
+            for (int i = 0; i < m_Connections.Length; i++)
+            {
+                if (!m_Connections[i].IsCreated) continue;
+                uint connId = m_ConnectionIds[i];
+                m_RttMonitor.RemoveConnection((int)connId);
+                pendingEvents.Add(TransportEvent.Disconnected(connId, m_ConnectionTokens[i]));
+                m_StaleConnections.Add(i);
+                m_Connections[i] = default;
+                m_ConnectionTokens[i] = null;
+                reported++;
+            }
+
+            CleanUpStaleConnections();
+            LogShift.LogWarning($"[UnityRelayTransport] Relay allocation is invalid; {(m_IsServer ? "host" : "client")} transport stopped and reported {reported} connection(s) disconnected. Start a new session to continue.");
 
             events.AddRange(pendingEvents);
             pendingEvents.Clear();
@@ -423,26 +580,37 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
             var pipeline = (mode & SendMode.Reliable) != 0 ? m_ReliablePipeline : m_UnreliablePipeline;
 
-            if (pipeline == m_UnreliablePipeline && data.Count > MTU_SAFE_THRESHOLD)
-            {
-                LogShift.LogWarning($"[UnityRelayTransport] Sending large unreliable packet ({data.Count} bytes). This might exceed MTU and get dropped!");
-            }
+            if (pipeline == m_UnreliablePipeline) ObserveLargeUnreliable(data.Count);
 
             for (int i = 0; i < m_Connections.Length; i++)
             {
                 if (m_ConnectionIds[i] == connectionId)
                 {
+                    if (pipeline == m_ReliablePipeline)
+                    {
+                        // A handle this transport already closed (hard failure) awaits its stale cleanup in Poll.
+                        if (m_Connections[i].IsCreated && SendReliable(i, data.Array, data.Offset, data.Count))
+                            m_Driver.ScheduleFlushSend(default).Complete();
+                        break;
+                    }
                     unsafe
                     {
-                        if (m_Driver.BeginSend(pipeline, m_Connections[i], out var writer) == 0)
+                        sendAttempts++; sendBytes += data.Count;
+                        int begin = m_Driver.BeginSend(pipeline, m_Connections[i], out var writer);
+                        if (begin == 0)
                         {
                             writer.WriteByte(0); // 0 = User Data
                             fixed (byte* ptr = data.Array)
                             {
                                 writer.WriteBytes(new Span<byte>(ptr + data.Offset, data.Count));
                             }
-                            m_Driver.EndSend(writer);
+                            int end = m_Driver.EndSend(writer);
+                            if (end < 0) { sendEndFailures++; lastSendFailure = end; }
+                            // Arena (r92): UTP writes the socket only inside ScheduleUpdate/ScheduleFlushSend, and the peers
+                            // poll once per 50 Hz tick; flush now so a sent datagram does not wait up to a tick to leave.
+                            else m_Driver.ScheduleFlushSend(default).Complete();
                         }
+                        else { sendBeginFailures++; lastSendFailure = begin; }
                     }
                     break;
                 }
@@ -455,9 +623,13 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
             var pipeline = (mode & SendMode.Reliable) != 0 ? m_ReliablePipeline : m_UnreliablePipeline;
 
-            if (pipeline == m_UnreliablePipeline && data.Count > MTU_SAFE_THRESHOLD)
+            if (pipeline == m_UnreliablePipeline) ObserveLargeUnreliable(data.Count);
+            else
             {
-                LogShift.LogWarning($"[UnityRelayTransport] Broadcasting large unreliable packet ({data.Count} bytes). This might exceed MTU and get dropped!");
+                // Each connection keeps its own reliable order and backlog.
+                for (int i = 0; i < m_Connections.Length; i++)
+                    if (m_Connections[i].IsCreated) SendReliable(i, data.Array, data.Offset, data.Count);
+                return;
             }
 
             unsafe
@@ -468,12 +640,16 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                     {
                         if (m_Connections[i].IsCreated)
                         {
-                            if (m_Driver.BeginSend(pipeline, m_Connections[i], out var writer) == 0)
+                            sendAttempts++; sendBytes += data.Count;
+                            int begin = m_Driver.BeginSend(pipeline, m_Connections[i], out var writer);
+                            if (begin == 0)
                             {
                                 writer.WriteByte(0); // 0 = User Data
                                 writer.WriteBytes(new Span<byte>(ptr + data.Offset, data.Count));
-                                m_Driver.EndSend(writer);
+                                int end = m_Driver.EndSend(writer);
+                                if (end < 0) { sendEndFailures++; lastSendFailure = end; }
                             }
+                            else { sendBeginFailures++; lastSendFailure = begin; }
                         }
                     }
                 }
@@ -488,12 +664,129 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
             {
                 if (m_Connections[i].IsCreated && m_ConnectionIds[i] == connectionId)
                 {
+                    // Nothing more is delivered on a closing handle; release its owned retry copies now.
+                    ReleasePendingReliable(connectionId);
                     m_Driver.Disconnect(m_Connections[i]);
                     // Let UTP asynchronously fire NetworkEvent.Type.Disconnect on the next Poll.
                     // DO NOT remove the connection handle here, otherwise we'll leak ghost players!
                     break;
                 }
             }
+        }
+
+        /// <summary>
+        /// One reliable payload to connection index i, in call order. Returns true if UTP accepted it now (the
+        /// caller flushes). Behind an existing backlog, on NetworkSendQueueFull, or while still Connecting, a pooled copy is deferred.
+        /// </summary>
+        private bool SendReliable(int i, byte[] array, int offset, int count)
+        {
+            uint id = m_ConnectionIds[i];
+            if (m_PendingReliable.TryGetValue(id, out var backlog) && backlog.Payloads.Count > 0)
+            {
+                DeferReliable(i, array, offset, count);
+                return false;
+            }
+            var attempt = TryReliable(i, array, offset, count, out int status);
+            if (attempt == ReliableAttempt.Accepted) return true;
+            if (attempt == ReliableAttempt.Wait) DeferReliable(i, array, offset, count);
+            else if (attempt == ReliableAttempt.Closed) reliableClosedDiscards++;
+            else FailReliableConnection(i, status, "UTP refused a reliable send");
+            return false;
+        }
+
+        // Connecting: wait for Connected. Disconnected (including Disconnecting): UTP reports the Disconnect at Poll,
+        // where the backlog is released. Connected: -5 is backpressure; every other status is a hard failure.
+        private ReliableAttempt TryReliable(int i, byte[] array, int offset, int count, out int status)
+        {
+            status = 0;
+            var state = m_Driver.GetConnectionState(m_Connections[i]);
+            if (state == NetworkConnection.State.Connecting) return ReliableAttempt.Wait;
+            if (state != NetworkConnection.State.Connected) return ReliableAttempt.Closed;
+            sendAttempts++; sendBytes += count;
+            status = m_Driver.BeginSend(m_ReliablePipeline, m_Connections[i], out var writer);
+            if (status != 0)
+            {
+                sendBeginFailures++; lastSendFailure = status;
+                return status == SendQueueFull ? ReliableAttempt.Wait : ReliableAttempt.Failed;
+            }
+            writer.WriteByte(0); // 0 = User Data
+            writer.WriteBytes(new Span<byte>(array, offset, count));
+            status = m_Driver.EndSend(writer);
+            if (status >= 0) { status = 0; return ReliableAttempt.Accepted; }
+            sendEndFailures++; lastSendFailure = status;
+            return status == SendQueueFull ? ReliableAttempt.Wait : ReliableAttempt.Failed;
+        }
+
+        private void DeferReliable(int i, byte[] array, int offset, int count)
+        {
+            uint id = m_ConnectionIds[i];
+            if (!m_PendingReliable.TryGetValue(id, out var backlog)) m_PendingReliable.Add(id, backlog = new PendingReliable());
+            if (backlog.Payloads.Count >= MaxPendingReliableMessages || backlog.Bytes + count > MaxPendingReliableBytes)
+            {
+                FailReliableConnection(i, SendQueueFull, $"reliable backlog would exceed {MaxPendingReliableMessages} payloads or {MaxPendingReliableBytes} bytes");
+                return;
+            }
+            byte[] copy = ArrayPool<byte>.Shared.Rent(Math.Max(count, 1));
+            Buffer.BlockCopy(array, offset, copy, 0, count);
+            backlog.Payloads.Enqueue((copy, count)); backlog.Bytes += count;
+            reliableDeferred++;
+            reliablePeakPending = Math.Max(reliablePeakPending, backlog.Payloads.Count);
+        }
+
+        private void RetryPendingReliable()
+        {
+            if (m_PendingReliable.Count == 0) return;
+            bool accepted = false;
+            for (int i = 0; i < m_Connections.Length; i++)
+            {
+                if (!m_Connections[i].IsCreated || !m_PendingReliable.TryGetValue(m_ConnectionIds[i], out var backlog)) continue;
+                while (backlog.Payloads.Count > 0)
+                {
+                    var (buffer, count) = backlog.Payloads.Peek();
+                    var attempt = TryReliable(i, buffer, 0, count, out int status);
+                    if (attempt == ReliableAttempt.Wait) break;
+                    if (attempt == ReliableAttempt.Closed) { reliableClosedDiscards += backlog.Payloads.Count; ReleasePendingReliable(m_ConnectionIds[i]); break; }
+                    if (attempt == ReliableAttempt.Failed) { FailReliableConnection(i, status, "UTP refused a deferred reliable send"); break; }
+                    backlog.Payloads.Dequeue(); backlog.Bytes -= count;
+                    ArrayPool<byte>.Shared.Return(buffer); // UTP's reliable stage now owns its copy.
+                    reliableRetried++; accepted = true;
+                }
+                if (backlog.Payloads.Count == 0) m_PendingReliable.Remove(m_ConnectionIds[i]);
+            }
+            if (accepted) m_Driver.ScheduleFlushSend(default).Complete();
+        }
+
+        private void ReleasePendingReliable(uint connectionId)
+        {
+            if (!m_PendingReliable.TryGetValue(connectionId, out var backlog)) return;
+            while (backlog.Payloads.Count > 0) ArrayPool<byte>.Shared.Return(backlog.Payloads.Dequeue().Buffer);
+            m_PendingReliable.Remove(connectionId);
+        }
+
+        private void ReleaseAllPendingReliable()
+        {
+            foreach (var backlog in m_PendingReliable.Values)
+                while (backlog.Payloads.Count > 0) ArrayPool<byte>.Shared.Return(backlog.Payloads.Dequeue().Buffer);
+            m_PendingReliable.Clear();
+        }
+
+        /// <summary>
+        /// A reliable payload that can never be delivered in order closes its connection rather than vanish: the handle
+        /// is disconnected and reported through the ordinary Disconnected event at the next Poll, as the Disconnect
+        /// branch there does. The handle is cleared here so UTP's own later Disconnect for it is never popped twice.
+        /// </summary>
+        private void FailReliableConnection(int i, int status, string reason)
+        {
+            uint id = m_ConnectionIds[i];
+            reliableHardFailures++; lastSendFailure = status;
+            ReleasePendingReliable(id);
+            LogShift.LogError($"[UnityRelayTransport] Reliable delivery to connection {id} failed: {reason} (status {status}). The connection is closed instead of dropping ordered reliable data.");
+            m_Driver.Disconnect(m_Connections[i]);
+            m_RttMonitor.RemoveConnection((int)id);
+            pendingEvents.Add(TransportEvent.Disconnected(id, m_ConnectionTokens[i]));
+            m_StaleConnections.Add(i);
+            m_Connections[i] = default;
+            m_ConnectionTokens[i] = null;
         }
 
         public override float GetRoundTripTime(uint connectionId)

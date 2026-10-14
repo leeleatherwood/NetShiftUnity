@@ -172,6 +172,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
         {
             if (config == null) config = new NetShiftClientConfig();
             else if (!(config is NetShiftClientConfig)) throw new ArgumentException("NetShiftClient requires NetShiftClientConfig");
+            _authenticatedConnections.Clear();
             base.Initialize(transport, config, logger);
 
             if (Prefabs == null)
@@ -270,7 +271,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
                 Role = AuthRole.Client,
                 PlayerId = ClientConfig.PlayerId,
                 SessionToken = ClientConfig.SessionToken,
-                ClientVersion = 1,
+                ClientVersion = ClientConfig.ClientVersion,
                 // Read straight off the registry rather than cached at Initialize: ManifestHash
                 // describes the BUILD's prefab database and is required to be readable without
                 // Initialize having run. A client with no registry sends 0, which the server
@@ -556,6 +557,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
 
         protected override void OnPeerDisconnected(uint connectionId)
         {
+            _authenticatedConnections.Remove(connectionId);
             // The immediate, unambiguous loss signal. A transport that notices the authority has
             // gone should not make this client wait out a silence timeout as well.
             ReportAuthorityLost($"transport reported connection {connectionId} disconnected");
@@ -1453,6 +1455,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
 
         public override void Shutdown()
         {
+            _authenticatedConnections.Clear();
             IsAuthenticated = false;
             if (_stateReplicator != null)
             {

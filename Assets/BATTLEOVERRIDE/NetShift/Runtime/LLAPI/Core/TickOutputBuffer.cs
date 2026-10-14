@@ -312,6 +312,8 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Core
             lengths[broadcastSlot] = 0;
         }
 
+        internal void FlushDirected(uint connectionId, SendMode mode) => FlushDirectedInternal(connectionId, mode);
+
         private void FlushDirectedInternal(uint connectionId, SendMode mode)
         {
             // No slot means nothing was ever queued for this connection this tick. Not an error:
