@@ -308,7 +308,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
         }
 
         /// <summary>
-        /// Arena (r92): drains the transport between fixed ticks, so datagrams that land mid-tick (gameplay input and
+        /// Drains the transport between fixed ticks, so datagrams that land mid-tick (gameplay input and
         /// snapshots) are dispatched within the frame instead of waiting up to one fixed step, and sends output queued since
         /// the last tick. The tick counter, pings, timeouts and per-tick bookkeeping still advance only in ExecuteTick.
         /// </summary>

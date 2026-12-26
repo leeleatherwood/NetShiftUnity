@@ -17,7 +17,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
     /// <summary>
     /// A Zero-Allocation Transport implementation utilizing Unity's official Transport Package (UTP) and Unity Relay.
     /// </summary>
-    public class UnityRelayTransport : NetShiftTransport
+    public class UnityRelayTransport : NetShiftTransport, IAddressableTransport
     {
         private NetworkDriver m_Driver;
         private NativeList<NetworkConnection> m_Connections;
@@ -269,11 +269,11 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
             var settings = new NetworkSettings();
             try
             {
-                // Menu payloads can exceed UTP's default 4 KiB. Cover NetShift's
+                // Reliable general messages can exceed UTP's default 4 KiB. Cover NetShift's
                 // 16 KiB general-message limit plus the datagram envelope.
                 settings.WithFragmentationStageParameters(payloadCapacity: 32 * 1024);
-                // A joiner staging a large Tribes map stalls its main thread for many seconds; UTP's default
-                // 30 s silence limit dropped such joiners in the 4-player group smoke. The LLAPI player timeout
+                // A joiner loading a large map can stall its main thread past UTP's default 30 s silence
+                // limit, which dropped it mid-load. The LLAPI player timeout
                 // (PlayerTimeoutTicks, 120 s) still bounds a genuinely dead peer.
                 settings.WithNetworkConfigParameters(disconnectTimeoutMS: 90000);
                 if (m_HasRelayData) settings.WithRelayParameters(ref m_RelayServerData);
@@ -338,7 +338,7 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
 
             m_Driver.ScheduleUpdate().Complete();
 
-            // Relay reports a timed-out or missing allocation as AllocationInvalid. r148c: UTP raised no
+            // Relay reports a timed-out or missing allocation as AllocationInvalid. UTP raised no
             // Disconnect for over a minute afterwards while the server re-kicked the same connection every tick.
             // NotEstablished (still binding) is not terminal and stays on the ordinary path.
             if (IsRelayAllocationInvalid())
@@ -606,8 +606,8 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                             }
                             int end = m_Driver.EndSend(writer);
                             if (end < 0) { sendEndFailures++; lastSendFailure = end; }
-                            // Arena (r92): UTP writes the socket only inside ScheduleUpdate/ScheduleFlushSend, and the peers
-                            // poll once per 50 Hz tick; flush now so a sent datagram does not wait up to a tick to leave.
+                            // UTP writes the socket only inside ScheduleUpdate/ScheduleFlushSend, and a peer
+                            // may poll only once per tick; flush now so a sent datagram does not wait up to a tick to leave.
                             else m_Driver.ScheduleFlushSend(default).Complete();
                         }
                         else { sendBeginFailures++; lastSendFailure = begin; }
@@ -667,8 +667,14 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                     // Nothing more is delivered on a closing handle; release its owned retry copies now.
                     ReleasePendingReliable(connectionId);
                     m_Driver.Disconnect(m_Connections[i]);
-                    // Let UTP asynchronously fire NetworkEvent.Type.Disconnect on the next Poll.
-                    // DO NOT remove the connection handle here, otherwise we'll leak ghost players!
+                    // UTP raises no Disconnect event for a handle closed locally, so report it here, as
+                    // FailReliableConnection does. Waiting for UTP left a timed-out peer connected for
+                    // good: the server kicked it again every tick.
+                    m_RttMonitor.RemoveConnection((int)connectionId);
+                    pendingEvents.Add(TransportEvent.Disconnected(connectionId, m_ConnectionTokens[i]));
+                    m_StaleConnections.Add(i);
+                    m_Connections[i] = default;
+                    m_ConnectionTokens[i] = null;
                     break;
                 }
             }
@@ -716,6 +722,13 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
             sendEndFailures++; lastSendFailure = status;
             return status == SendQueueFull ? ReliableAttempt.Wait : ReliableAttempt.Failed;
         }
+
+        /// <summary>
+        /// True while reliable payloads to this connection wait behind a full UTP window. A sender of
+        /// superseding state should hold its next send while this is true rather than extend the backlog.
+        /// </summary>
+        public bool HasDeferredReliable(uint connectionId) =>
+            m_PendingReliable.TryGetValue(connectionId, out var backlog) && backlog.Payloads.Count > 0;
 
         private void DeferReliable(int i, byte[] array, int offset, int count)
         {
@@ -787,6 +800,19 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
             m_StaleConnections.Add(i);
             m_Connections[i] = default;
             m_ConnectionTokens[i] = null;
+        }
+
+        /// <summary>
+        /// The peer's IP address, without the port, on a direct connection. Null over Relay, where the
+        /// endpoint is the Relay server's and never the peer's.
+        /// </summary>
+        public string GetRemoteAddress(uint connectionId)
+        {
+            if (!m_IsActive || m_HasRelayData) return null;
+            for (int i = 0; i < m_Connections.Length; i++)
+                if (m_Connections[i].IsCreated && m_ConnectionIds[i] == connectionId)
+                    return m_Driver.GetRemoteEndpoint(m_Connections[i]).ToFixedStringNoPort().ToString();
+            return null;
         }
 
         public override float GetRoundTripTime(uint connectionId)

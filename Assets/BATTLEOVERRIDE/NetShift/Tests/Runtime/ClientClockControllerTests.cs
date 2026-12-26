@@ -225,6 +225,34 @@ namespace BATTLEOVERRIDE.NetShift.Tests
                 "disconnect and the next session inherits an estimate of the last one's timeline.");
         }
 
+        /// <summary>
+        /// A reliable payload released from a send backlog arrives now but carries the tick it was
+        /// written at. It must not steer the clock: 500 ticks is far past the snap band, so a client
+        /// that believed it would jump backwards and then forwards again on the next fresh ping.
+        /// </summary>
+        [Test]
+        public void StaleEnvelope_DoesNotMoveTheClock()
+        {
+            var handleFrame = typeof(NetShiftClient).GetMethod("HandleFrameReceived", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.IsNotNull(handleFrame, "NetShiftClient.HandleFrameReceived not found.");
+            SetRtt(0f);
+
+            _client.Tick.SetTick(1003);
+            handleFrame.Invoke(_client, new object[] { 1000u });
+            var fresh = _client.LastClockUpdate;
+            Assert.That(fresh.OffsetTicks, Is.EqualTo(-3f).Within(0.01f), "Precondition: a fresh envelope feeds the clock.");
+
+            handleFrame.Invoke(_client, new object[] { 500u });
+            Assert.AreEqual(1003u, _client.Tick.CurrentTick, "A stale envelope snapped the clock.");
+            Assert.AreEqual(fresh.OffsetTicks, _client.LastClockUpdate.OffsetTicks, "A stale envelope fed the estimate.");
+            Assert.AreEqual(1000u, _client.LatestServerTickReceived);
+
+            _client.Tick.SetTick(1014);
+            handleFrame.Invoke(_client, new object[] { 1001u });
+            Assert.That(_client.LastClockUpdate.OffsetTicks, Is.EqualTo(-4f).Within(0.01f),
+                "The next newer envelope must still feed the estimate (-3 blended with -13 at alpha 0.1).");
+        }
+
         // --- the answer is applied to the right things -------------------------------------
 
         [Test]

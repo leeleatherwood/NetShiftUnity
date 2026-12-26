@@ -558,6 +558,10 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
         protected override void OnPeerDisconnected(uint connectionId)
         {
             _authenticatedConnections.Remove(connectionId);
+            // CompleteHandoffArrival releases the old authority's connection, and a transport may
+            // report that close back to us. It is not the loss of the authority we moved to.
+            if (Handoff.State == HandoffState.Complete && !IsCurrentAuthority(connectionId)) return;
+
             // The immediate, unambiguous loss signal. A transport that notices the authority has
             // gone should not make this client wait out a silence timeout as well.
             ReportAuthorityLost($"transport reported connection {connectionId} disconnected");
@@ -939,10 +943,14 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
             TicksSinceAuthorityContact = 0;
 
             // IsNewer, not a raw `>`: the comparison has to survive the tick counter wrapping.
-            if (TickManager.IsNewer(frame, LatestServerTickReceived))
-            {
-                LatestServerTickReceived = frame;
-            }
+            //
+            // Only the newest envelope feeds the clock. A reliable payload delivered from a send
+            // backlog carries the tick it was written at, so interleaving those with fresh pings
+            // snapped the clock back and forth by hundreds of ticks. HandleWelcome assigns
+            // LatestServerTickReceived outright, so moving to an authority whose tick is lower
+            // does not starve the estimate.
+            if (!TickManager.IsNewer(frame, LatestServerTickReceived)) return;
+            LatestServerTickReceived = frame;
 
             // Drive the clock estimate from the ENVELOPE, not from snapshots. Every datagram
             // carries the server's tick — including pings, which flow every tick regardless of

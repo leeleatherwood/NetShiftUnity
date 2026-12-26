@@ -48,7 +48,44 @@ namespace BATTLEOVERRIDE.NetShift.Tests
             GameObject.DestroyImmediate(go);
         }
 
+        /// <summary>
+        /// Arriving at a new authority releases the old connection, and a transport such as
+        /// UnityRelayTransport reports that close back. It must not read as losing the new authority.
+        /// </summary>
+        [Test]
+        public void HandoffComplete_ClosingTheOldConnection_DoesNotEndTheSession()
+        {
+            const System.Reflection.BindingFlags Private = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var arrive = typeof(NetShiftClient).GetMethod("CompleteHandoffArrival", Private);
+            var disconnected = typeof(NetShiftClient).GetMethod("OnPeerDisconnected", Private);
+            Assert.IsNotNull(arrive);
+            Assert.IsNotNull(disconnected);
 
+            var go = new GameObject();
+            try
+            {
+                var client = go.AddComponent<NetShiftClient>();
+                client.Initialize(new MockTransport(), new NetShiftClientConfig());
+                int losses = 0;
+                client.OnDisconnected += _ => losses++;
+
+                const uint OldAuthority = 0u, NewAuthority = 1u << 24;
+                typeof(HandoffCoordinator).GetProperty("State").SetValue(client.Handoff, HandoffState.Connecting);
+                arrive.Invoke(client, new object[] { NewAuthority });
+                Assert.AreEqual(NewAuthority, client.ServerConnectionId);
+                Assert.AreEqual(HandoffState.Complete, client.Handoff.State);
+
+                disconnected.Invoke(client, new object[] { OldAuthority });
+                Assert.AreEqual(0, losses, "Releasing the old authority was reported as losing the session.");
+
+                disconnected.Invoke(client, new object[] { NewAuthority });
+                Assert.AreEqual(1, losses, "Losing the current authority must still end the session.");
+            }
+            finally
+            {
+                GameObject.DestroyImmediate(go);
+            }
+        }
 
         [Test]
         public void RouteAll_ContainsHandlerExceptions()
