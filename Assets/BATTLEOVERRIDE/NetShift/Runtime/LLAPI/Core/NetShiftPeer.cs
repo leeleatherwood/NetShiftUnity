@@ -308,6 +308,21 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
         }
 
         /// <summary>
+        /// Drains the transport between fixed ticks, so datagrams that land mid-tick (gameplay input and
+        /// snapshots) are dispatched within the frame instead of waiting up to one fixed step, and sends output queued since
+        /// the last tick. The tick counter, pings, timeouts and per-tick bookkeeping still advance only in ExecuteTick.
+        /// </summary>
+        public void PollBetweenTicks()
+        {
+            if (!IsRunning) return;
+            Transport.Poll(transportEvents);
+            ProcessTransportEvents();
+            if (!IsRunning || outputBuffer == null) return; // a handler shut this peer down mid-poll
+            FlushOutputBuffers();
+            outputBuffer.Clear();
+        }
+
+        /// <summary>
         /// Per-tick work that runs after <see cref="ExecuteTick"/> has executed and advanced the
         /// tick. Empty on the base peer; NetShiftServer overrides it to broadcast snapshots.
         ///
@@ -583,6 +598,16 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI
         }
 
         protected virtual uint GetAckFrame(uint connectionId) => 0;
+
+        // Oversized reliable application messages use the transport's fragmentation pipeline,
+        // after any queued messages on the same channel. This preserves admission ordering
+        // without putting a fragmented payload into the MTU-bounded tick buffer.
+        public void SendMessageAfterQueued<T>(uint connectionId, MessageType type, T message, SendMode mode) where T : INetSerializable
+        {
+            if ((mode & SendMode.Reliable) == 0) throw new ArgumentException("Ordered fragmented messages require reliable delivery.", nameof(mode));
+            outputBuffer.FlushDirected(connectionId, mode & ~SendMode.Immediate);
+            SendMessage(connectionId, type, message, mode | SendMode.Immediate);
+        }
 
         public void SendMessage<T>(uint connectionId, MessageType type, T message, SendMode mode) where T : INetSerializable
         {

@@ -14,6 +14,9 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Core
         /// </summary>
         public ulong PlayerId;
 
+        // Application wire/build version, checked by RequiredClientVersion on the server.
+        public uint ClientVersion = 1;
+
         /// <summary>
         /// A secure token verifying the session validity across reconnects.
         /// </summary>

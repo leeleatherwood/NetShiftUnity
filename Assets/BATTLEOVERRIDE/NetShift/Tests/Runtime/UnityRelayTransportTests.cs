@@ -131,6 +131,69 @@ namespace BATTLEOVERRIDE.NetShift.Tests
             GameObject.DestroyImmediate(clientGo);
         }
 
+        /// <summary>
+        /// More reliable payloads than UTP's 32-packet window, sent without polling in between. UTP
+        /// refuses the excess with NetworkSendQueueFull; every payload must still arrive, in order.
+        /// </summary>
+        [UnityTest]
+        public IEnumerator DirectConnection_ReliableBurstPastTheWindow_ArrivesInOrder()
+        {
+            const int Burst = 100;
+            var serverGo = new GameObject("UnityRelayTransport_Server3");
+            var server = serverGo.AddComponent<UnityRelayTransport>();
+            server.Port = 28473;
+            var clientGo = new GameObject("UnityRelayTransport_Client3");
+            var client = clientGo.AddComponent<UnityRelayTransport>();
+            client.Address = "127.0.0.1";
+            client.Port = 28473;
+            server.StartServer();
+            client.ConnectClient();
+
+            var serverEvents = new List<TransportEvent>();
+            var clientEvents = new List<TransportEvent>();
+            uint connId = 0;
+            bool clientConnected = false;
+            yield return PumpUntil(() =>
+            {
+                foreach (var evt in serverEvents) if (evt.Type == TransportEventType.Connected) connId = evt.ConnectionId;
+                foreach (var evt in clientEvents) if (evt.Type == TransportEventType.Connected) clientConnected = true;
+                return connId != 0 && clientConnected;
+            }, server, client, serverEvents, clientEvents);
+            Assert.AreNotEqual(0u, connId);
+            Assert.IsTrue(clientConnected);
+
+            Assert.AreEqual("127.0.0.1", ((IAddressableTransport)server).GetRemoteAddress(connId));
+            Assert.IsNull(server.GetRemoteAddress(connId + 1), "An unknown connection has no address.");
+
+            Assert.IsFalse(server.HasDeferredReliable(connId));
+            for (int i = 0; i < Burst; i++) server.Send(connId, new ArraySegment<byte>(new[] { (byte)i }), SendMode.Reliable);
+            Assert.IsTrue(server.HasDeferredReliable(connId), "The burst never filled the window, so this test is vacuous.");
+
+            var received = new List<byte>();
+            clientEvents.Clear();
+            for (int frame = 0; frame < 600 && received.Count < Burst; frame++)
+            {
+                server.Poll(serverEvents);
+                client.Poll(clientEvents);
+                foreach (var evt in clientEvents)
+                {
+                    if (evt.Type != TransportEventType.DataReceived) continue;
+                    received.Add(evt.Data.Array[evt.Data.Offset]);
+                    evt.Dispose();
+                }
+                yield return null;
+            }
+
+            Assert.AreEqual(Burst, received.Count, "Reliable payloads refused by a full window were lost.");
+            for (int i = 0; i < Burst; i++) Assert.AreEqual((byte)i, received[i], "Reliable payloads arrived out of order.");
+            Assert.IsFalse(server.HasDeferredReliable(connId));
+
+            server.Shutdown();
+            client.Shutdown();
+            GameObject.DestroyImmediate(serverGo);
+            GameObject.DestroyImmediate(clientGo);
+        }
+
         [UnityTest]
         public IEnumerator DirectConnection_ReusesFreedSlot_WithoutIdCollision()
         {
@@ -167,14 +230,29 @@ namespace BATTLEOVERRIDE.NetShift.Tests
 
             server.Disconnect(firstConnId);
             serverEvents.Clear();
+            bool serverSawDisconnect = false;
             yield return PumpUntil(() =>
             {
                 foreach (var evt in serverEvents)
                 {
-                    if (evt.Type == TransportEventType.Disconnected) return true;
+                    if (evt.Type == TransportEventType.Disconnected && evt.ConnectionId == firstConnId) serverSawDisconnect = true;
                 }
-                return false;
+                return serverSawDisconnect;
             }, server, client1, serverEvents, client1Events);
+
+            // PumpUntil also returns when it runs out of frames, so without this assertion the slot was
+            // never freed and the rest of the test proved nothing about reuse.
+            Assert.IsTrue(serverSawDisconnect, "The server never observed its own Disconnect, so the peer stays connected for good.");
+
+            // Reported once, and a second close of the released handle is a no-op.
+            server.Disconnect(firstConnId);
+            for (int i = 0; i < 10; i++)
+            {
+                server.Poll(serverEvents);
+                Assert.IsEmpty(serverEvents, "The closed handle must be reported exactly once.");
+                client1.Poll(client1Events);
+                yield return null;
+            }
 
             client1.Shutdown();
             GameObject.DestroyImmediate(client1Go);
