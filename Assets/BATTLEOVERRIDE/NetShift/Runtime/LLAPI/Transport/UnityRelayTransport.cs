@@ -273,8 +273,8 @@ namespace BATTLEOVERRIDE.NetShift.LLAPI.Transport
                 // 16 KiB general-message limit plus the datagram envelope.
                 settings.WithFragmentationStageParameters(payloadCapacity: 32 * 1024);
                 // A joiner loading a large map can stall its main thread past UTP's default 30 s silence
-                // limit, which dropped it mid-load. The LLAPI player timeout
-                // (PlayerTimeoutTicks, 120 s) still bounds a genuinely dead peer.
+                // limit, which dropped it mid-load. NetShift's own silence limits still bound a genuinely
+                // dead peer: TimeoutTicks on the server, AuthorityTimeoutTicks on the client.
                 settings.WithNetworkConfigParameters(disconnectTimeoutMS: 90000);
                 if (m_HasRelayData) settings.WithRelayParameters(ref m_RelayServerData);
                 m_Driver = NetworkDriver.Create(settings);
